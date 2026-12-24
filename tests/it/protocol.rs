@@ -443,3 +443,123 @@ fn a_type_too_large_for_one_answer_is_read_in_parts() {
         .unwrap();
     assert_eq!(got.list.len(), 3);
 }
+
+#[test]
+fn a_cut_list_is_not_taken_for_all() {
+    // The first answer holds `maxObjectsInGet` of three objects, without saying that it was cut.
+    let server = |has_query: bool| {
+        Fake::with_session(json!({"maxObjectsInGet": 2}), move |r| {
+            methods(r, |m, a| match m {
+                "x:Domain/query" if !has_query => {
+                    ("error".into(), json!({"type": "unknownMethod"}))
+                }
+                "x:Domain/query" if a["anchor"].is_null() => {
+                    (m.into(), json!({"ids": ["a", "b", "c"]}))
+                }
+                "x:Domain/query" => (m.into(), json!({"ids": []})),
+                _ => {
+                    let ids = a["ids"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or(vec![json!("a"), json!("b")]);
+                    let list: Vec<Value> = ids.iter().map(|id| json!({ "id": id })).collect();
+                    (m.into(), json!({"list": list, "notFound": []}))
+                }
+            })
+        })
+    };
+    let fake = server(true);
+    let got = fake.client().get_all(&account(), "x:Domain", &[]).unwrap();
+    assert_eq!(got.list.len(), 3);
+    let fake = server(false);
+    let e = fake
+        .client()
+        .get_all(&account(), "x:Domain", &[])
+        .unwrap_err();
+    assert!(matches!(e, Error::Limit(_)), "{e}");
+}
+
+#[test]
+fn a_server_that_loses_its_anchors_ends_the_reading() {
+    // No anchor is ever found; and: the second id is never found as an anchor.
+    for lost in ["", "b"] {
+        let fake = Fake::with_session(json!({}), move |r| {
+            methods(r, |m, a| match a["anchor"].as_str() {
+                Some(anchor) if lost.is_empty() || anchor == lost => {
+                    ("error".into(), json!({"type": "anchorNotFound"}))
+                }
+                Some(_) => (m.into(), json!({"ids": ["b"]})),
+                None => (m.into(), json!({"ids": ["a", "b"]})),
+            })
+        });
+        let e = fake
+            .client()
+            .ids(&account(), "Email", Value::Null, Value::Null)
+            .unwrap_err();
+        assert!(matches!(e, Error::Protocol(_)), "{e}");
+        assert!(fake.api_requests().len() < 100);
+    }
+}
+
+#[test]
+fn arguments_that_are_no_object_are_refused() {
+    for args in [json!("text"), json!(["list"]), json!(7), Value::Null] {
+        for object in ["Blob", "x:Domain", "Email"] {
+            let args = args.clone();
+            let fake = Fake::with_session(json!({}), move |r| {
+                methods(r, |m, _| (m.into(), args.clone()))
+            });
+            let client = fake.client();
+            let e = client.get_all(&account(), object, &[]).unwrap_err();
+            assert!(matches!(e, Error::Protocol(_)), "{e}");
+            let e = client.get(&account(), object, &ids(1), &[]).unwrap_err();
+            assert!(matches!(e, Error::Protocol(_)), "{e}");
+        }
+    }
+}
+
+#[test]
+fn a_failed_implicit_answer_is_not_complete() {
+    for (name, args) in [
+        ("error", json!({"type": "forbidden"})),
+        (
+            "Email/set",
+            json!({"notUpdated": {"e": {"type": "notFound"}}}),
+        ),
+    ] {
+        let fake = Fake::with_session(json!({}), move |_| {
+            reply(json!({"methodResponses": [
+                ["EmailSubmission/set", {"newState": "n", "destroyed": ["s"]}, "0"],
+                [name, args, "0"],
+            ]}))
+        });
+        let change = Set {
+            destroy: vec!["s".into()],
+            ..Set::default()
+        };
+        let answer = fake
+            .client()
+            .set(&account(), "EmailSubmission", change)
+            .unwrap();
+        assert!(!answer.complete(), "{name}");
+    }
+}
+
+#[test]
+fn debug_holds_none_of_the_servers_words() {
+    let fake = Fake::with_session(json!({}), |_| {
+        reply(json!({"methodResponses": [
+            ["Email/set", {"newState": "n", "notDestroyed":
+                {"s": {"type": "forbidden", "properties": ["private-word"]}}}, "0"],
+            ["private-word", {}, "0"],
+        ]}))
+    });
+    let change = Set {
+        destroy: vec!["s".into()],
+        ..Set::default()
+    };
+    let answer = fake.client().set(&account(), "Email", change).unwrap();
+    assert_eq!(answer.not_destroyed["s"].properties, ["private-word"]);
+    let shown = format!("{answer:?} {:?}", answer.implicit);
+    assert!(!shown.contains("private-word"), "{shown}");
+}

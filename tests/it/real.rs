@@ -142,18 +142,33 @@ fn session_logins_and_the_registry() {
     );
     destroy(&admin, &id, "x:AllowedIp", std::slice::from_ref(&new));
 
-    // Singletons and actions, as the declaring tools use them.
-    let singleton = ["singleton".to_owned()];
-    let http = admin.get(&id, "x:Http", &singleton, &[]).unwrap();
-    assert_eq!(http.list.len(), 1);
-    let change = Set {
-        update: object(json!({"singleton": {"enableHsts": false}})),
-        ..Set::default()
-    };
-    assert!(admin.set(&id, "x:Http", change).unwrap().complete());
-    let action = create([("r".to_owned(), json!({"@type": "ReloadSettings"}))]);
-    let done = admin.set(&id, "x:Action", action).unwrap();
-    assert!(done.complete(), "{:?}", done.not_created);
+    // More registry objects than one answer holds: the server cuts such a list without a word.
+    let domains = create((0..7).map(|i| {
+        (
+            format!("d{i}"),
+            json!({"name": format!("d{i}.example.test")}),
+        )
+    }));
+    let made = admin.set(&id, "x:Domain", domains).unwrap();
+    assert!(made.complete(), "{:?}", made.not_created);
+    let cut = admin
+        .call(
+            &[capability::CORE, capability::STALWART],
+            &[Call::new("x:Domain/get", json!({"ids": null}), "g")],
+        )
+        .unwrap();
+    assert_eq!(
+        cut[0].result().unwrap()["list"].as_array().unwrap().len(),
+        5
+    );
+    let all = admin.get_all(&id, "x:Domain", &["name"]).unwrap();
+    assert_eq!(all.list.len(), 8);
+    // Signatures and tasks are made in the background: their number moves, so it is only read.
+    for kind in ["x:Account", "x:DkimSignature", "x:Task"] {
+        admin
+            .get_all(&id, kind, &[])
+            .unwrap_or_else(|e| panic!("{kind}: {e}"));
+    }
 }
 
 #[test]

@@ -68,7 +68,7 @@ impl fmt::Debug for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Refusal")
             .field("kind", &self.kind)
-            .field("properties", &self.properties)
+            .field("properties", &self.properties.len())
             .finish_non_exhaustive()
     }
 }
@@ -90,9 +90,18 @@ pub struct SetAnswer {
 }
 
 impl SetAnswer {
-    /// Whether nothing was refused.
+    /// Whether nothing was refused, in the answers the server added of itself as well.
     pub fn complete(&self) -> bool {
-        self.not_created.is_empty() && self.not_updated.is_empty() && self.not_destroyed.is_empty()
+        self.not_created.is_empty()
+            && self.not_updated.is_empty()
+            && self.not_destroyed.is_empty()
+            && self.implicit.iter().all(|r| {
+                r.result().is_ok_and(|args| {
+                    ["notCreated", "notUpdated", "notDestroyed"]
+                        .iter()
+                        .all(|k| args[k].as_object().is_none_or(|m| m.is_empty()))
+                })
+            })
     }
 
     /// The id of the object created under this creation id.
@@ -170,7 +179,11 @@ impl Client {
     }
 
     /// The ids of every object that matches `filter`, in the order of `sort` (`Value::Null` for
-    /// neither). An object that is there for the whole reading is in the list exactly once.
+    /// neither). An object that is there for the whole reading is in the list exactly once, **provided
+    /// the order does not change meanwhile**: no `sort`, or one by a property that is fixed for an
+    /// object's life, such as `receivedAt`. Sorted by one that changes during the reading, objects can
+    /// be missed without an error. The same holds for an object that only starts or stops matching
+    /// `filter` while it is read.
     pub fn ids(
         &self,
         a: &AccountId,
@@ -205,6 +218,8 @@ impl Client {
         };
         let mut out: Vec<String> = Vec::new();
         let mut seen = HashSet::new();
+        // The longest the list has been, and the anchors the server has not found.
+        let (mut longest, mut misses) = (0, 0);
         loop {
             let mut args = json!({ "accountId": a.as_str(), "limit": page });
             if !filter.is_null() {
@@ -224,6 +239,14 @@ impl Client {
                 Ok(answer) => answer,
                 Err(Error::Method(e)) if e.kind == "anchorNotFound" => match out.pop() {
                     Some(gone) => {
+                        misses += 1;
+                        // Objects that leave cost one miss each; far more than were ever listed
+                        // means that the server does not find anchors it has just named.
+                        if misses > 2 * longest + 16 {
+                            return Err(Error::Protocol(format!(
+                                "`{method}` keeps losing its anchor, so the list cannot be completed"
+                            )));
+                        }
                         seen.remove(&gone);
                         continue;
                     }
@@ -242,6 +265,7 @@ impl Client {
                     "`{method}` does not move past its anchor, so the list cannot be completed"
                 )));
             }
+            longest = longest.max(out.len());
             each(&ids)?;
         }
     }
@@ -285,17 +309,26 @@ impl Client {
         }
     }
 
-    /// Every object of the type. Where there are more than one answer holds (`maxObjectsInGet`), the
-    /// ids are queried and fetched in parts; a type without a query method then stays an error.
+    /// Every object of the type. When one answer cannot be trusted to hold them all (the server
+    /// refuses, or answers `maxObjectsInGet` objects or more: Stalwart cuts its `x:` lists there
+    /// without saying so), the ids are queried and fetched in parts. For a type without a query
+    /// method that is an error.
     pub fn get_all(&self, a: &AccountId, object: &str, properties: &[&str]) -> Result<Got> {
-        match self.get_part(a, object, None, properties) {
+        let max = self.limits().max_objects_in_get;
+        let unsure = match self.get_part(a, object, None, properties) {
+            Ok(got) if got.list.len() < max => return Ok(got),
+            Ok(_) => Error::Limit(format!(
+                "`{object}/get` answered {max} objects or more, which may not be all, and the type has no query"
+            )),
             Err(Error::Method(refused)) if refused.kind == "requestTooLarge" => {
-                match self.ids(a, object, Value::Null, Value::Null) {
-                    Ok(ids) => self.get(a, object, &ids, properties),
-                    Err(_) => Err(Error::Method(refused)),
-                }
+                Error::Method(refused)
             }
-            other => other,
+            Err(e) => return Err(e),
+        };
+        match self.ids(a, object, Value::Null, Value::Null) {
+            Ok(ids) => self.get(a, object, &ids, properties),
+            Err(Error::Method(e)) if e.kind == "unknownMethod" => Err(unsure),
+            Err(e) => Err(e),
         }
     }
 
@@ -389,8 +422,10 @@ impl Client {
     }
 
     /// Creates, updates and destroys. A change larger than the server takes is split into several
-    /// requests, each holding to the state the one before left; if a later one fails, the error is
-    /// [`Error::Partial`]. A change that uses creation ids (`#name`) is never split. Never repeated:
+    /// requests; if a later one fails, the error is [`Error::Partial`]. When `if_in_state` was given,
+    /// each request holds to the state the one before left; without it, none is guarded. A single
+    /// object too large for the server is found only when its request is refused, after earlier
+    /// parts were sent. A change that uses creation ids (`#name`) is never split. Never repeated:
     /// after a lost connection, read before trying again.
     pub fn set(&self, a: &AccountId, object: &str, change: Set) -> Result<SetAnswer> {
         let method = format!("{object}/set");

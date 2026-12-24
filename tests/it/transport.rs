@@ -368,3 +368,23 @@ fn upload_returns_the_blob_id() {
     assert_eq!(client.upload(&a, "message/rfc822", b"raw").unwrap(), "B7");
     assert_eq!(fake.api_requests()[0].path, "/up/a1/");
 }
+
+#[test]
+fn only_a_whole_download_is_one() {
+    for code in [201, 202, 204, 206] {
+        let fake = Fake::with_session(json!({}), move |_| Reply::Answer {
+            status: code,
+            headers: Vec::new(),
+            body: b"part".to_vec(),
+        });
+        let client = fake.client();
+        let a = client.account("someone@example.org").unwrap();
+        let mut out = Vec::new();
+        let e = client.download(&a, "b", &mut out, 100).unwrap_err();
+        assert!(
+            matches!(e, Error::Status { status, .. } if status == code),
+            "{e}"
+        );
+        assert!(out.is_empty());
+    }
+}

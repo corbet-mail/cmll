@@ -145,8 +145,8 @@ impl Response {
 impl fmt::Debug for Response {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Response")
-            .field("name", &self.name)
             .field("id", &self.id)
+            .field("refused", &(self.name == "error"))
             .finish_non_exhaustive()
     }
 }
@@ -501,6 +501,11 @@ impl Client {
             let (Some(name), Some(id)) = (a[0].as_str(), a[2].as_str()) else {
                 return Err(Error::Protocol("a malformed method response".into()));
             };
+            if !a[1].is_object() {
+                return Err(Error::Protocol(
+                    "a method response without an object of arguments".into(),
+                ));
+            }
             let call = calls
                 .iter()
                 .find(|c| c.id == id)
@@ -591,7 +596,9 @@ impl Client {
             .map_err(transport)?;
             let status = response.status().as_u16();
             match status {
-                200..=299 => return Ok(response.into_body()),
+                // Any other success (a part, nothing yet) would pass for the whole.
+                200 => return Ok(response.into_body()),
+                201 if matches!(send, Send::Post { .. }) => return Ok(response.into_body()),
                 301 | 302 | 303 | 307 | 308 if matches!(send, Send::Get) => {
                     let next = response
                         .headers()

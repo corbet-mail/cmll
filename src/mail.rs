@@ -16,7 +16,8 @@ pub struct Folder {
     pub name: String,
     pub parent: Option<String>,
     pub role: Option<String>,
-    /// The names from the top folder down to this one. A name may hold `/`.
+    /// The names from the top folder down to this one. A name may hold `/`. Where a parent is not
+    /// visible to this login (a shared subfolder), the path starts below it.
     pub path: Vec<String>,
 }
 
@@ -77,7 +78,9 @@ fn tree(state: String, list: &[Value]) -> Result<Folders> {
             if !passed.insert(up) {
                 return Err(bad("holds a loop"));
             }
-            let (name, next, _) = named.get(up).ok_or_else(|| bad("lacks a parent folder"))?;
+            let Some((name, next, _)) = named.get(up) else {
+                break;
+            };
             path.push((*name).to_owned());
             above = *next;
         }
@@ -150,12 +153,15 @@ mod tests {
         assert_eq!(folders.by_role("inbox").unwrap().id, "a");
         assert_eq!(folders.by_path(&["Inbox", "Work", "Deep"]).unwrap().id, "c");
         assert_eq!(folders.list[0].id, "a");
-        assert!(
-            tree(
-                "s".into(),
-                &[json!({"id": "x", "name": "n", "parentId": "y"})]
-            )
-            .is_err()
+        let shared = [
+            json!({"id": "x", "name": "n", "parentId": "not shared"}),
+            json!({"id": "z", "name": "below", "parentId": "x"}),
+        ];
+        let part = tree("s".into(), &shared).unwrap();
+        assert_eq!(part.by_path(&["n", "below"]).unwrap().id, "z");
+        assert_eq!(
+            part.by_id("x").unwrap().parent.as_deref(),
+            Some("not shared")
         );
         let loop_ = [
             json!({"id": "x", "name": "n", "parentId": "y"}),

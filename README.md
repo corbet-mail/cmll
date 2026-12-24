@@ -20,7 +20,7 @@ let got = client.get(&account, "Email", &ids, &["id", "size"])?;
 | `read_only` | refuses every method that could change something, and `upload`, before anything is sent |
 | `accounts`, `account` | the accounts of the session; one by its name |
 | `call` | one request with several method calls, back references included |
-| `ids`, `ids_paged` | every id a query matches, complete while objects arrive and leave |
+| `ids`, `ids_paged` | every id a query matches; complete while objects arrive and leave only if the order is fixed: unsorted, or sorted by something that does not change, such as `receivedAt` |
 | `get`, `get_all` | objects by id or all of them, split as the server's limits require |
 | `changes` | everything since a state, all pages merged |
 | `set` | create, update, destroy, with `ifInState`; refused objects with their reason |
@@ -41,10 +41,11 @@ A `Login` is basic (`Login::basic`, also the master form `admin%user`) or a bear
 ## Rules it keeps
 
 - https only; plain http only to a loopback address. A redirect is followed only on the same origin, and never for a `POST`. No proxy is taken from the environment.
+- At log level `trace` the HTTP layer writes the raw request, login included: a program never sets that level for it.
 - No secret, address or server free text in an error or `Debug` output. `MethodError::description` and `Refusal::value` hold the server's words for those who ask.
 - Reads are repeated on a lost connection, 429 and 503 (`Retry-After` kept, a wait over two minutes is not waited for). A request that can change something is never repeated: after `Error::Transport` or `Error::Timeout` its outcome is unknown.
 - An answer that lacks what was asked for is an error, never an empty list.
-- A `set` larger than the server takes is sent in parts, each holding to the state the one before left. A failure after the first part is `Error::Partial`. A change that refers to its own creation ids (`#name`) is never split.
+- A `set` larger than the server takes is sent in parts. When `if_in_state` was given, each holds to the state the one before left. A failure after the first part is `Error::Partial`; an object too large for the server is only found when its part is refused, after earlier parts were sent. A change that refers to its own creation ids (`#name`) is never split.
 - `call` is not split: a request over `maxCallsInRequest` or `maxSizeRequest` is refused before it is sent.
 
 ## Limits of what it does

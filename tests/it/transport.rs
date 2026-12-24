@@ -388,3 +388,18 @@ fn only_a_whole_download_is_one() {
         assert!(out.is_empty());
     }
 }
+
+#[test]
+fn the_wait_a_server_asks_for_is_told() {
+    let fake = Fake::with_session(json!({"maxConcurrentUpload": 7}), |_| {
+        header(429, "Retry-After", "30")
+    });
+    let client = fake.client();
+    assert_eq!(client.limits().max_concurrent_upload, 7);
+    let a = client.account("someone@example.org").unwrap();
+    let e = client.upload(&a, "text/plain", b"x").unwrap_err();
+    assert!(
+        matches!(e, Error::Status { status: 429, retry_after: Some(wait), .. } if wait == Duration::from_secs(30)),
+        "{e:?}"
+    );
+}

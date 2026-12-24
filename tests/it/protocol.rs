@@ -563,3 +563,34 @@ fn debug_holds_none_of_the_servers_words() {
     let shown = format!("{answer:?} {:?}", answer.implicit);
     assert!(!shown.contains("private-word"), "{shown}");
 }
+
+#[test]
+fn an_import_is_split_and_every_email_is_answered_for() {
+    let fake = Fake::with_session(json!({"maxObjectsInSet": 2}), |r| {
+        methods(r, |m, a| {
+            let mut created = serde_json::Map::new();
+            let mut refused = serde_json::Map::new();
+            for key in a["emails"].as_object().unwrap().keys() {
+                if key == "bad" {
+                    refused.insert(key.clone(), json!({"type": "invalidEmail"}));
+                } else if key != "lost" {
+                    created.insert(key.clone(), json!({"id": format!("id-{key}")}));
+                }
+            }
+            (
+                m.into(),
+                json!({"newState": "n", "created": created, "notCreated": refused}),
+            )
+        })
+    });
+    let emails = |keys: &[&str]| -> serde_json::Map<String, Value> {
+        keys.iter().map(|k| ((*k).to_owned(), json!({}))).collect()
+    };
+    let client = fake.client();
+    let answer = cmll::mail::import(&client, &account(), emails(&["a", "bad", "c"])).unwrap();
+    assert_eq!(answer.created_id("c"), Some("id-c"));
+    assert_eq!(answer.not_created["bad"].kind, "invalidEmail");
+    assert_eq!(fake.api_requests().len(), 2);
+    let e = cmll::mail::import(&client, &account(), emails(&["a", "lost"])).unwrap_err();
+    assert!(matches!(e, Error::Protocol(_)), "{e}");
+}

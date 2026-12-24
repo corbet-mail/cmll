@@ -64,6 +64,17 @@ pub struct Refusal {
     pub value: Value,
 }
 
+impl From<Value> for Refusal {
+    /// From a `SetError`.
+    fn from(value: Value) -> Refusal {
+        Refusal {
+            kind: kind_word(value["type"].as_str()),
+            properties: strings(&value["properties"], "", "").unwrap_or_default(),
+            value,
+        }
+    }
+}
+
 impl fmt::Debug for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Refusal")
@@ -567,14 +578,7 @@ impl Client {
         let refused = |key: &str| -> BTreeMap<String, Refusal> {
             map(key)
                 .into_iter()
-                .map(|(id, value)| {
-                    let refusal = Refusal {
-                        kind: kind_word(value["type"].as_str()),
-                        properties: strings(&value["properties"], "", "").unwrap_or_default(),
-                        value,
-                    };
-                    (id, refusal)
-                })
+                .map(|(id, value)| (id, Refusal::from(value)))
                 .collect()
         };
         let answer = SetAnswer {

@@ -27,6 +27,7 @@ let got = client.get(&account, "Email", &ids, &["id", "size"])?;
 | `download`, `upload` | blobs, with a size limit |
 | `mail::folders` | the folder tree with paths and roles |
 | `mail::digests` | SHA-256 of blobs, computed by the server (RFC 9404) |
+| `mail::import` | emails from uploaded blobs, split as the limits require |
 
 A `Login` is basic (`Login::basic`, also the master form `admin%user`) or a bearer token (`Login::bearer`), with these settings:
 

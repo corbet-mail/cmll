@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
 // SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 
-//! What the mail tools share: the folders with their paths and roles, and content digests.
+//! What the mail tools share: the folders with their paths and roles, content digests and import.
 
 use crate::capability;
-use crate::{AccountId, Client, Error, Result, Value};
+use crate::{AccountId, Call, Client, Error, Refusal, Result, SetAnswer, Value};
 use base64::Engine as _;
+use serde_json::{Map, json};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
@@ -137,10 +138,80 @@ pub fn digests(
     Ok(out)
 }
 
+/// Makes emails of uploaded blobs (`Email/import`): creation id to the `EmailImport` object
+/// (`blobId`, `mailboxIds`, `keywords`, `receivedAt`). The answer's `created` and `not_created` hold
+/// every creation id. More than the server takes in one request are sent in parts, and a failure
+/// after the first part is [`Error::Partial`]. Never repeated: after a lost connection, look for
+/// the messages before trying again.
+pub fn import(client: &Client, a: &AccountId, emails: Map<String, Value>) -> Result<SetAnswer> {
+    let limits = client.limits();
+    let room = limits.max_size_request.saturating_sub(1024);
+    let mut parts: Vec<Map<String, Value>> = vec![Map::new()];
+    let mut size = 0;
+    for (key, email) in emails {
+        let entry = key.len() + email.to_string().len() + 4;
+        let held = parts.last().map_or(0, Map::len);
+        if held > 0 && (held == limits.max_objects_in_set || size + entry > room) {
+            parts.push(Map::new());
+            size = 0;
+        }
+        size += entry;
+        parts
+            .last_mut()
+            .expect("there is a part")
+            .insert(key, email);
+    }
+    let mut all = SetAnswer::default();
+    for (n, part) in parts.into_iter().filter(|p| !p.is_empty()).enumerate() {
+        match import_part(client, a, part, &mut all) {
+            Ok(()) => {}
+            Err(cause) if n > 0 => {
+                return Err(Error::Partial {
+                    done: Box::new(all),
+                    cause: Box::new(cause),
+                });
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(all)
+}
+
+fn import_part(
+    client: &Client,
+    a: &AccountId,
+    emails: Map<String, Value>,
+    all: &mut SetAnswer,
+) -> Result<()> {
+    let asked: Vec<String> = emails.keys().cloned().collect();
+    let args = json!({ "accountId": a.as_str(), "emails": emails });
+    let call = Call::new("Email/import", args, "0");
+    let mut answer = client
+        .call(&[capability::CORE, capability::MAIL], &[call])?
+        .swap_remove(0)
+        .into_result()?;
+    let lacks = |what: &str| Error::Protocol(format!("`Email/import` answered without {what}"));
+    if let Some(state) = answer["newState"].as_str() {
+        all.new_state = state.to_owned();
+    }
+    for key in asked {
+        if let Some(made) = answer["created"].get(&key).filter(|m| m["id"].is_string()) {
+            all.created.insert(key, made.clone());
+        } else {
+            let value = answer
+                .get_mut("notCreated")
+                .and_then(|refused| refused.get_mut(&key))
+                .map(Value::take)
+                .ok_or_else(|| lacks("the outcome of an email"))?;
+            all.not_created.insert(key, Refusal::from(value));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn paths_roles_and_broken_trees() {

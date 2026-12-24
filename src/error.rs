@@ -23,10 +23,12 @@ pub enum Error {
     Timeout,
     /// 401 or 403.
     Unauthorized { status: u16 },
-    /// Another HTTP status. `problem` is the JMAP problem type, if the server named one.
+    /// Another HTTP status. `problem` is the JMAP problem type, if the server named one;
+    /// `retry_after` the wait it asked for (429 and 503).
     Status {
         status: u16,
         problem: Option<String>,
+        retry_after: Option<std::time::Duration>,
     },
     /// An answer, or a blob, is larger than the limit (in bytes).
     TooLarge { limit: u64 },
@@ -100,7 +102,9 @@ impl fmt::Display for Error {
             Error::Transport(why) => write!(f, "the connection failed: {why}"),
             Error::Timeout => f.write_str("the server did not answer in time"),
             Error::Unauthorized { status } => write!(f, "the login was refused ({status})"),
-            Error::Status { status, problem } => match problem {
+            Error::Status {
+                status, problem, ..
+            } => match problem {
                 Some(p) => write!(f, "the server answered {status} ({p})"),
                 None => write!(f, "the server answered {status}"),
             },

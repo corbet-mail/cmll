@@ -71,6 +71,8 @@ pub struct Limits {
     pub max_calls_in_request: usize,
     pub max_size_request: usize,
     pub max_size_upload: u64,
+    /// Uploads the server takes at the same time from one login.
+    pub max_concurrent_upload: usize,
 }
 
 /// One method call of a request.
@@ -251,7 +253,11 @@ fn status_error(status: u16, body: Body) -> Error {
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .and_then(|v| v["type"].as_str().map(|t| kind_word(Some(t))));
-    Error::Status { status, problem }
+    Error::Status {
+        status,
+        problem,
+        retry_after: None,
+    }
 }
 
 // Marked deprecated for lacking post-quantum key exchange; the alternative does not link statically.
@@ -349,6 +355,7 @@ impl Client {
                 max_calls_in_request: 16,
                 max_size_request: 10_000_000,
                 max_size_upload: 50_000_000,
+                max_concurrent_upload: 4,
             },
             max_answer: login.max_answer,
             retries: login.retries,
@@ -391,6 +398,7 @@ impl Client {
             max_calls_in_request: number("maxCallsInRequest", l.max_calls_in_request),
             max_size_request: number("maxSizeRequest", l.max_size_request),
             max_size_upload: core["maxSizeUpload"].as_u64().unwrap_or(l.max_size_upload),
+            max_concurrent_upload: number("maxConcurrentUpload", l.max_concurrent_upload),
         };
         let accounts = session["accounts"]
             .as_object()
@@ -612,10 +620,11 @@ impl Client {
                 }
                 429 | 503 => {
                     let wait = retry_after(response.headers());
-                    return Err(Failure::Again(
-                        status_error(status, response.into_body()),
-                        wait,
-                    ));
+                    let mut error = status_error(status, response.into_body());
+                    if let Error::Status { retry_after, .. } = &mut error {
+                        *retry_after = wait;
+                    }
+                    return Err(Failure::Again(error, wait));
                 }
                 _ => return Err(Failure::Fatal(status_error(status, response.into_body()))),
             }

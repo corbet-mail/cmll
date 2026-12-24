@@ -50,6 +50,8 @@ A `Login` is basic (`Login::basic`, also the master form `admin%user`) or a bear
 ## Limits of what it does
 
 - No push (event source, WebSocket) and no asynchronous interface.
+- `maxConcurrentRequests` is not enforced: a program that shares a `Client` between threads keeps within it itself.
+- The session is read once; accounts added later need a new `Client`.
 - Stalwart's `x:` registry objects have no state: `Got::state` is empty for them, as for `Blob`.
 - Stalwart does not refuse a `sinceState` it never gave; `changes` then lists everything. Keep states from this account only.
 

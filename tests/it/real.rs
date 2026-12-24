@@ -141,6 +141,19 @@ fn session_logins_and_the_registry() {
             .contains(&new)
     );
     destroy(&admin, &id, "x:AllowedIp", std::slice::from_ref(&new));
+
+    // Singletons and actions, as the declaring tools use them.
+    let singleton = ["singleton".to_owned()];
+    let http = admin.get(&id, "x:Http", &singleton, &[]).unwrap();
+    assert_eq!(http.list.len(), 1);
+    let change = Set {
+        update: object(json!({"singleton": {"enableHsts": false}})),
+        ..Set::default()
+    };
+    assert!(admin.set(&id, "x:Http", change).unwrap().complete());
+    let action = create([("r".to_owned(), json!({"@type": "ReloadSettings"}))]);
+    let done = admin.set(&id, "x:Action", action).unwrap();
+    assert!(done.complete(), "{:?}", done.not_created);
 }
 
 #[test]
@@ -182,6 +195,14 @@ fn folders_blobs_states_and_refusals() {
     for (blob, raw) in blobs.iter().zip(&raws) {
         assert_eq!(digests[blob], <[u8; 32]>::from(Sha256::digest(raw)));
     }
+    // Ids the server never gave: each one is answered for.
+    let unknown: Vec<String> = ["zzzzzz", "not an id!", ""].map(str::to_owned).into();
+    for kind in ["Email", "Mailbox", "Blob"] {
+        let got = client.get(&a, kind, &unknown, &["id"]).unwrap();
+        assert_eq!((got.list.len(), got.not_found.len()), (0, 3), "{kind}");
+    }
+    assert!(mail::digests(&client, &a, &unknown).unwrap().is_empty());
+
     let mut content = Vec::new();
     let length = client
         .download(&a, &blobs[3], &mut content, 1 << 20)
@@ -300,6 +321,20 @@ fn read_while_it_moves(server: &Server, kind: &str, sort: Value, new: &dyn Fn(us
     let unique: HashSet<&String> = got.iter().collect();
     assert_eq!(unique.len(), got.len(), "{kind}: a repeat");
     assert!(made > 20 && !gone.is_empty());
+    // What the stepping back rests on: an anchor that has left is refused as such.
+    let anchor = gone.iter().next().unwrap();
+    let query = json!({"accountId": a.as_str(), "anchor": anchor, "anchorOffset": 1});
+    let refused = client
+        .call(
+            &[capability::CORE, capability::MAIL, capability::CONTACTS],
+            &[Call::new(format!("{kind}/query"), query, "q")],
+        )
+        .unwrap();
+    let e = refused[0].result().unwrap_err();
+    assert!(
+        matches!(&e, Error::Method(m) if m.kind == "anchorNotFound"),
+        "{e}"
+    );
     for id in start.iter().filter(|id| !gone.contains(*id)) {
         assert!(
             unique.contains(id),
@@ -391,6 +426,26 @@ fn the_other_objects_the_tools_use() {
             .unwrap()
             .updated
             .contains_key(&id)
+    );
+
+    let vacation = Set {
+        update: object(json!({"singleton": {"isEnabled": false}})),
+        ..Set::default()
+    };
+    assert!(
+        client
+            .set(&a, "VacationResponse", vacation)
+            .unwrap()
+            .complete()
+    );
+    let one = ["singleton".to_owned()];
+    assert_eq!(
+        client
+            .get(&a, "VacationResponse", &one, &[])
+            .unwrap()
+            .list
+            .len(),
+        1
     );
 
     let script = b"require [\"fileinto\"];\r\nkeep;\r\n";

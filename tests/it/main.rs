@@ -5,4 +5,5 @@ mod fake;
 mod protocol;
 mod real;
 mod stalwart;
+mod tls;
 mod transport;

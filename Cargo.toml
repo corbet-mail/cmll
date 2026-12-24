@@ -16,3 +16,5 @@ ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 sha2 = "0.11"
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }

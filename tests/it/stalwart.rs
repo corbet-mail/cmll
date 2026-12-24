@@ -63,21 +63,28 @@ pub struct Server {
     pub port: u16,
 }
 
-fn wait_for(child: &mut Child, port: u16, log: &Path) {
-    let end = Instant::now() + Duration::from_secs(90);
-    while Instant::now() < end {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return;
+/// Starts the server and waits for its port. On a busy machine its database can be locked for too
+/// long at the start; the server then ends, and is started again.
+fn listening(mut spawn: impl FnMut() -> Child, port: u16, log: &Path) -> Child {
+    for _ in 0..3 {
+        let mut child = spawn();
+        let end = Instant::now() + Duration::from_secs(180);
+        while Instant::now() < end {
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                return child;
+            }
+            if child.try_wait().expect("the server's state").is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
-        if child.try_wait().expect("the server's state").is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
+        let _ = child.kill();
+        let _ = child.wait();
     }
-    let tail = std::fs::read_to_string(log).unwrap_or_default();
+    let tail = std::fs::read(log).unwrap_or_default();
     panic!(
         "the server did not come up; its log ends:\n{}",
-        &tail[tail.len().saturating_sub(1500)..]
+        String::from_utf8_lossy(&tail[tail.len().saturating_sub(1500)..])
     );
 }
 
@@ -115,11 +122,11 @@ impl Server {
         };
 
         // First start, in recovery mode: it lets the registry be written before the listener exists.
-        let mut first = spawn(&[
-            ("STALWART_RECOVERY_MODE", "true".into()),
+        let recovery = [
+            ("STALWART_RECOVERY_MODE", "true".to_owned()),
             ("STALWART_RECOVERY_MODE_PORT", setup.to_string()),
-        ]);
-        wait_for(&mut first, setup, &log);
+        ];
+        let mut first = listening(|| spawn(&recovery), setup, &log);
         let plan_file = dir.join("plan.ndjson");
         std::fs::write(&plan_file, plan(port, jmap)).expect("the plan");
         let out = Command::new(&tools.cli)
@@ -140,8 +147,8 @@ impl Server {
             String::from_utf8_lossy(&out.stderr)
         );
 
-        let mut child = spawn(&[("STALWART_PUBLIC_URL", format!("http://127.0.0.1:{port}"))]);
-        wait_for(&mut child, port, &log);
+        let public = [("STALWART_PUBLIC_URL", format!("http://127.0.0.1:{port}"))];
+        let child = listening(|| spawn(&public), port, &log);
         Server { child, dir, port }
     }
 

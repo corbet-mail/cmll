@@ -1,0 +1,166 @@
+// SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
+
+//! What the mail tools share: the folders with their paths and roles, and content digests.
+
+use crate::capability;
+use crate::{AccountId, Client, Error, Result, Value};
+use base64::Engine as _;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+
+/// A folder (`Mailbox`).
+#[derive(Clone)]
+pub struct Folder {
+    pub id: String,
+    pub name: String,
+    pub parent: Option<String>,
+    pub role: Option<String>,
+    /// The names from the top folder down to this one. A name may hold `/`.
+    pub path: Vec<String>,
+}
+
+impl fmt::Debug for Folder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Folder")
+            .field("id", &self.id)
+            .field("role", &self.role)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The folders of an account, sorted by path.
+#[derive(Debug, Clone, Default)]
+pub struct Folders {
+    /// The state of the account's mailboxes, for `ifInState`.
+    pub state: String,
+    pub list: Vec<Folder>,
+}
+
+impl Folders {
+    pub fn by_id(&self, id: &str) -> Option<&Folder> {
+        self.list.iter().find(|f| f.id == id)
+    }
+
+    pub fn by_role(&self, role: &str) -> Option<&Folder> {
+        self.list.iter().find(|f| f.role.as_deref() == Some(role))
+    }
+
+    pub fn by_path(&self, path: &[&str]) -> Option<&Folder> {
+        self.list
+            .iter()
+            .find(|f| f.path.iter().map(String::as_str).eq(path.iter().copied()))
+    }
+}
+
+/// Every folder of the account with its path.
+pub fn folders(client: &Client, a: &AccountId) -> Result<Folders> {
+    let got = client.get_all(a, "Mailbox", &["id", "name", "parentId", "role"])?;
+    tree(got.state, &got.list)
+}
+
+fn tree(state: String, list: &[Value]) -> Result<Folders> {
+    let bad = |why: &str| Error::Protocol(format!("the folder list {why}"));
+    let mut named: HashMap<&str, (&str, Option<&str>, Option<&str>)> = HashMap::new();
+    for m in list {
+        let (Some(id), Some(name)) = (m["id"].as_str(), m["name"].as_str()) else {
+            return Err(bad("holds a folder without id or name"));
+        };
+        named.insert(id, (name, m["parentId"].as_str(), m["role"].as_str()));
+    }
+    let mut out = Vec::with_capacity(named.len());
+    for (id, (name, parent, role)) in &named {
+        let mut path = vec![(*name).to_owned()];
+        let mut above = *parent;
+        let mut passed = HashSet::from([*id]);
+        while let Some(up) = above {
+            if !passed.insert(up) {
+                return Err(bad("holds a loop"));
+            }
+            let (name, next, _) = named.get(up).ok_or_else(|| bad("lacks a parent folder"))?;
+            path.push((*name).to_owned());
+            above = *next;
+        }
+        path.reverse();
+        out.push(Folder {
+            id: (*id).to_owned(),
+            name: (*name).to_owned(),
+            parent: parent.map(str::to_owned),
+            role: role.map(str::to_owned),
+            path,
+        });
+    }
+    out.sort_by(|a, b| (&a.path, &a.id).cmp(&(&b.path, &b.id)));
+    Ok(Folders { state, list: out })
+}
+
+/// SHA-256 of the content of blobs, computed by the server (`Blob/get`, RFC 9404): nothing is
+/// downloaded. A blob the server does not have is not in the map.
+pub fn digests(
+    client: &Client,
+    a: &AccountId,
+    blobs: &[String],
+) -> Result<HashMap<String, [u8; 32]>> {
+    const DIGEST: &str = "digest:sha-256";
+    let offers = client
+        .capabilities()
+        .iter()
+        .map(String::as_str)
+        .chain(
+            client
+                .accounts()
+                .iter()
+                .filter(|x| &x.id == a)
+                .flat_map(|x| x.capabilities.iter().map(String::as_str)),
+        )
+        .any(|c| c == capability::BLOB);
+    if !offers {
+        return Err(Error::Protocol(
+            "the server does not offer the Blob extension (RFC 9404)".into(),
+        ));
+    }
+    let got = client.get(a, "Blob", blobs, &[DIGEST])?;
+    let mut out = HashMap::new();
+    for blob in &got.list {
+        let digest = blob[DIGEST]
+            .as_str()
+            .and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok())
+            .and_then(|d| <[u8; 32]>::try_from(d).ok());
+        let (Some(id), Some(digest)) = (blob["id"].as_str(), digest) else {
+            return Err(Error::Protocol("a blob came without its digest".into()));
+        };
+        out.insert(id.to_owned(), digest);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn paths_roles_and_broken_trees() {
+        let list = [
+            json!({"id": "c", "name": "Deep", "parentId": "b", "role": null}),
+            json!({"id": "a", "name": "Inbox", "parentId": null, "role": "inbox"}),
+            json!({"id": "b", "name": "Work", "parentId": "a"}),
+        ];
+        let folders = tree("s".into(), &list).unwrap();
+        assert_eq!(folders.by_role("inbox").unwrap().id, "a");
+        assert_eq!(folders.by_path(&["Inbox", "Work", "Deep"]).unwrap().id, "c");
+        assert_eq!(folders.list[0].id, "a");
+        assert!(
+            tree(
+                "s".into(),
+                &[json!({"id": "x", "name": "n", "parentId": "y"})]
+            )
+            .is_err()
+        );
+        let loop_ = [
+            json!({"id": "x", "name": "n", "parentId": "y"}),
+            json!({"id": "y", "name": "m", "parentId": "x"}),
+        ];
+        assert!(tree("s".into(), &loop_).is_err());
+    }
+}

@@ -1,0 +1,69 @@
+# cmll
+
+The shared code of the mail tools (the `l` letter of the mail family): a blocking JMAP client (RFC 8620) in Rust, and the helpers for mail (RFC 8621) that more than one tool needs. A library, no program.
+
+```rust
+use cmll::{Client, Login, Secret, Value};
+
+let login = Login::basic("https://mail.example.org", "user@example.org", Secret::new(password));
+let client = Client::connect(&login)?.read_only();
+let account = client.account("user@example.org")?;
+let ids = client.ids(&account, "Email", Value::Null, Value::Null)?;
+let got = client.get(&account, "Email", &ids, &["id", "size"])?;
+```
+
+## The client
+
+| Method | What it does |
+|---|---|
+| `Client::connect` | opens the session (`/.well-known/jmap`, or the URL itself when it has a path) |
+| `read_only` | refuses every method that could change something, and `upload`, before anything is sent |
+| `accounts`, `account` | the accounts of the session; one by its name |
+| `call` | one request with several method calls, back references included |
+| `ids`, `ids_paged` | every id a query matches, complete while objects arrive and leave |
+| `get`, `get_all` | objects by id or all of them, split as the server's limits require |
+| `changes` | everything since a state, all pages merged |
+| `set` | create, update, destroy, with `ifInState`; refused objects with their reason |
+| `download`, `upload` | blobs, with a size limit |
+| `mail::folders` | the folder tree with paths and roles |
+| `mail::digests` | SHA-256 of blobs, computed by the server (RFC 9404) |
+
+A `Login` is basic (`Login::basic`, also the master form `admin%user`) or a bearer token (`Login::bearer`), with these settings:
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `ca_pem` | trust exactly these certificate authorities | the system's (Mozilla's where there are none) |
+| `keep_origin` | send everything to the address given, taking only the paths from the session | off: a session naming another host, port or scheme is refused |
+| `timeout` | time for one request, its answer included | 300 s |
+| `max_answer` | largest answer to a method call | 64 MiB |
+| `retry` | repeats of a read, and the first wait | 3, 1 s doubled each time |
+
+## Rules it keeps
+
+- https only; plain http only to a loopback address. A redirect is followed only on the same origin, and never for a `POST`. No proxy is taken from the environment.
+- No secret, address or server free text in an error or `Debug` output. `MethodError::description` and `Refusal::value` hold the server's words for those who ask.
+- Reads are repeated on a lost connection, 429 and 503 (`Retry-After` kept, a wait over two minutes is not waited for). A request that can change something is never repeated: after `Error::Transport` or `Error::Timeout` its outcome is unknown.
+- An answer that lacks what was asked for is an error, never an empty list.
+- A `set` larger than the server takes is sent in parts, each holding to the state the one before left. A failure after the first part is `Error::Partial`. A change that refers to its own creation ids (`#name`) is never split.
+- `call` is not split: a request over `maxCallsInRequest` or `maxSizeRequest` is refused before it is sent.
+
+## Limits of what it does
+
+- No push (event source, WebSocket) and no asynchronous interface.
+- Stalwart's `x:` registry objects have no state: `Got::state` is empty for them, as for `Blob`.
+- Stalwart does not refuse a `sinceState` it never gave; `changes` then lists everything. Keep states from this account only.
+
+## Build and test
+
+    cargo test --locked
+
+The tests in `tests/it/real.rs` run against a throwaway Stalwart on the loopback address and are skipped, saying so, unless both are set:
+
+| Variable | Program |
+|---|---|
+| `CMLL_TEST_STALWART` | the Stalwart server |
+| `CMLL_TEST_STALWART_CLI` | the Stalwart command line tool |
+
+## Licence
+
+LGPL-3.0-only WITH LGPL-3.0-linking-exception. See `LICENSE`, `LICENSES/` and `REUSE.toml`.

@@ -10,11 +10,12 @@ readme = "README.md"
 [dependencies]
 base64 = "0.23"
 httpdate = "1"
+# ring, not aws-lc: a static musl release links with no more than the host's C compiler.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 serde_json = "1"
-ureq = { version = "3.6", default-features = false, features = ["rustls"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 
 [dev-dependencies]
 sha2 = "0.11"
-rcgen = "0.14"
-rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }

@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::fmt;
 use std::io::Read as _;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use ureq::Body;
 use ureq::http::{self, header};
@@ -253,6 +254,12 @@ fn status_error(status: u16, body: Body) -> Error {
     Error::Status { status, problem }
 }
 
+// Marked deprecated for lacking post-quantum key exchange; the alternative does not link statically.
+#[allow(deprecated)]
+fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 fn tls_roots(ca_pem: Option<&[u8]>) -> Result<ureq::tls::RootCerts> {
     use ureq::tls::{Certificate, PemItem, RootCerts, parse_pem};
     if let Some(pem) = ca_pem {
@@ -320,6 +327,7 @@ impl Client {
             .proxy(None)
             .tls_config(
                 ureq::tls::TlsConfig::builder()
+                    .unversioned_rustls_crypto_provider(ring_provider())
                     .root_certs(tls_roots(login.ca_pem.as_deref())?)
                     .build(),
             )

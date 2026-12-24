@@ -27,7 +27,8 @@ fn server(issuer: &Issuer<'static, KeyPair>) -> String {
         .unwrap()
         .signed_by(&key, issuer)
         .unwrap();
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()

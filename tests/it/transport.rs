@@ -403,3 +403,41 @@ fn the_wait_a_server_asks_for_is_told() {
         "{e:?}"
     );
 }
+
+#[test]
+fn downloads_and_uploads_stay_on_the_host_too() {
+    for key in ["downloadUrl", "uploadUrl"] {
+        let fake = Fake::new(move |_, base| {
+            let mut s = session(base, json!({}));
+            s[key] = json!("http://other.example.test/{accountId}/");
+            reply(s)
+        });
+        let e = Client::connect(&fake.login()).err();
+        assert!(matches!(e, Some(Error::Url(_))), "{key}: {e:?}");
+    }
+}
+
+#[test]
+fn a_download_cut_on_the_way_is_not_started_again() {
+    let fake = Fake::with_session(json!({}), |_| Reply::Cut(b"first".to_vec()));
+    let client = fake.client();
+    let a = client.account("someone@example.org").unwrap();
+    let mut out = Vec::new();
+    assert!(client.download(&a, "b", &mut out, 1000).is_err());
+    assert_eq!(out, b"first");
+    assert_eq!(fake.api_requests().len(), 1);
+}
+
+#[test]
+fn a_name_two_accounts_have_picks_neither() {
+    let fake = Fake::new(|_, base| {
+        let mut s = session(base, json!({}));
+        s["accounts"]["a2"]["name"] = json!("someone@example.org");
+        reply(s)
+    });
+    let e = fake.client().account("someone@example.org").unwrap_err();
+    assert!(
+        matches!(e, Error::NoSuchAccount { matching: 2, .. }),
+        "{e:?}"
+    );
+}

@@ -37,6 +37,8 @@ pub enum Reply {
         headers: Vec<(&'static str, String)>,
         body: Vec<u8>,
     },
+    /// A body is announced longer than what comes before the connection closes.
+    Cut(Vec<u8>),
     /// The connection is closed without an answer.
     Drop,
     /// Nothing is said for this long.
@@ -130,6 +132,14 @@ impl Fake {
                     let reply = handler.lock().unwrap()(&request, &base);
                     match reply {
                         Reply::Drop => {}
+                        Reply::Cut(body) => {
+                            let head = format!(
+                                "HTTP/1.1 200 X\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                                body.len() + 100
+                            );
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(&body);
+                        }
                         Reply::Stall(time) => std::thread::sleep(time),
                         Reply::Answer {
                             status,

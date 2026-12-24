@@ -594,3 +594,86 @@ fn an_import_is_split_and_every_email_is_answered_for() {
     let e = cmll::mail::import(&client, &account(), emails(&["a", "lost"])).unwrap_err();
     assert!(matches!(e, Error::Protocol(_)), "{e}");
 }
+
+#[test]
+fn a_refusal_in_the_second_part_of_a_set_is_kept() {
+    let fake = Fake::with_session(json!({"maxObjectsInSet": 1}), |r| {
+        methods(r, |m, a| {
+            let id = a["destroy"][0].as_str().unwrap();
+            let mut answer = json!({"oldState": "a", "newState": "b"});
+            if id == "second" {
+                answer["notDestroyed"] = json!({"second": {"type": "forbidden"}});
+            } else {
+                answer["destroyed"] = json!([id]);
+            }
+            (m.to_owned(), answer)
+        })
+    });
+    let change = Set {
+        destroy: vec!["first".into(), "second".into()],
+        ..Set::default()
+    };
+    let answer = fake.client().set(&account(), "Email", change).unwrap();
+    assert_eq!(answer.destroyed, ["first"]);
+    assert_eq!(answer.not_destroyed["second"].kind, "forbidden");
+    assert!(!answer.complete());
+}
+
+#[test]
+fn a_type_that_is_free_text_does_not_reach_the_error() {
+    let fake = Fake::with_session(json!({}), |r| {
+        methods(r, |_, _| {
+            (
+                "error".into(),
+                json!({"type": "no mail for private@example.net"}),
+            )
+        })
+    });
+    let e = fake
+        .client()
+        .get(&account(), "Email", &ids(1), &[])
+        .unwrap_err();
+    let text = format!("{e} {e:?}");
+    assert!(text.contains("unnamedError"), "{text}");
+    assert!(!text.contains("private"), "{text}");
+}
+
+#[test]
+fn a_blob_without_its_digest_is_an_error() {
+    let fake = Fake::new(|r, base| {
+        if r.path == "/.well-known/jmap" {
+            let mut s = crate::fake::session(base, json!({}));
+            s["capabilities"][capability::BLOB] = json!({});
+            return reply(s);
+        }
+        methods(r, |m, _| {
+            (
+                m.to_owned(),
+                json!({"state": "s", "list": [{"id": "B1"}], "notFound": []}),
+            )
+        })
+    });
+    let e = cmll::mail::digests(&fake.client(), &account(), &["B1".into()]).unwrap_err();
+    assert!(matches!(e, Error::Protocol(_)), "{e}");
+}
+
+#[test]
+fn an_answer_to_another_question_is_an_error() {
+    // The second is one answer too many, beside the right one.
+    let answers = [
+        json!([["Core/echo", {}, "e"], ["Core/echo", {}, "never-asked"]]),
+        json!([["Core/other", {}, "e"]]),
+    ];
+    for responses in answers {
+        let sent = responses.clone();
+        let fake = Fake::with_session(json!({}), move |_| {
+            reply(json!({"methodResponses": sent, "sessionState": "s"}))
+        });
+        let call = Call::new("Core/echo", json!({}), "e");
+        let e = fake
+            .client()
+            .call(&[capability::CORE], &[call])
+            .unwrap_err();
+        assert!(matches!(e, Error::Protocol(_)), "{responses}: {e}");
+    }
+}

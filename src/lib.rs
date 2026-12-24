@@ -13,6 +13,8 @@
 //! # Ok::<(), cmll::Error>(())
 //! ```
 
+#![forbid(unsafe_code)]
+
 mod blob;
 mod client;
 mod error;

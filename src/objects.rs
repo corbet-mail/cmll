@@ -564,7 +564,16 @@ impl Client {
             args.insert("destroy".into(), json!(change.destroy));
         }
         let call = Call::new(method.clone(), Value::Object(args), "0");
-        let mut answers = self.call(&self.using_for(object), &[call])?.into_iter();
+        let mut using = self.using_for(object);
+        // these make the server call `Email/set`, and it behaves as if it knew no mail unless asked to
+        // (RFC 8620 section 3.3; the examples of RFC 8621 section 7.5 name it)
+        if object == "EmailSubmission"
+            && change.extra.keys().any(|k| k.starts_with("onSuccess"))
+            && self.capabilities().iter().any(|c| c == cap::MAIL)
+        {
+            using.push(cap::MAIL);
+        }
+        let mut answers = self.call(&using, &[call])?.into_iter();
         let first = answers
             .next()
             .ok_or_else(|| lacks(&method, "a response"))?
@@ -596,17 +605,27 @@ impl Client {
             not_destroyed: refused("notDestroyed"),
             implicit: answers.collect(),
         };
-        let unanswered =
-            change
-                .create
-                .keys()
-                .any(|k| !answer.created.contains_key(k) && !answer.not_created.contains_key(k))
-                || change.update.keys().any(|k| {
-                    !answer.updated.contains_key(k) && !answer.not_updated.contains_key(k)
-                })
-                || change.destroy.iter().any(|k| {
-                    !answer.destroyed.contains(k) && !answer.not_destroyed.contains_key(k)
-                });
+        // an object named `#creationId` is answered for under the id it got (RFC 8620 section 5.3)
+        let real = |key: &str| {
+            key.strip_prefix('#')
+                .and_then(|new| answer.created.get(new)?["id"].as_str())
+        };
+        let unanswered = change
+            .create
+            .keys()
+            .any(|k| !answer.created.contains_key(k) && !answer.not_created.contains_key(k))
+            || change.update.keys().any(|k| {
+                !answer.updated.contains_key(k)
+                    && !real(k).is_some_and(|id| answer.updated.contains_key(id))
+                    && !answer.not_updated.contains_key(k)
+                    && !real(k).is_some_and(|id| answer.not_updated.contains_key(id))
+            })
+            || change.destroy.iter().any(|k| {
+                !answer.destroyed.contains(k)
+                    && !real(k).is_some_and(|id| answer.destroyed.iter().any(|d| d == id))
+                    && !answer.not_destroyed.contains_key(k)
+                    && !real(k).is_some_and(|id| answer.not_destroyed.contains_key(id))
+            });
         if unanswered {
             return Err(lacks(&method, "the outcome of an object"));
         }

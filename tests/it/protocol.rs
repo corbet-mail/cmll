@@ -677,3 +677,54 @@ fn an_answer_to_another_question_is_an_error() {
         assert!(matches!(e, Error::Protocol(_)), "{responses}: {e}");
     }
 }
+
+#[test]
+fn a_submission_that_changes_mail_names_the_mail_capability() {
+    let fake = store(json!({}));
+    let client = fake.client();
+    for extra in [
+        "onSuccessUpdateEmail",
+        "onSuccessDestroyEmail",
+        "somethingElse",
+    ] {
+        let mut change = Set::default();
+        change.create.insert("s".into(), json!({"emailId": "e"}));
+        change.extra.insert(extra.into(), json!(["#s"]));
+        client.set(&account(), "EmailSubmission", change).unwrap();
+    }
+    let named: Vec<bool> = fake
+        .api_requests()
+        .iter()
+        .map(|r| {
+            let using = r.json()["using"].clone();
+            using.as_array().unwrap().contains(&json!(capability::MAIL))
+        })
+        .collect();
+    assert_eq!(named, [true, true, false]);
+}
+
+#[test]
+fn an_object_named_by_creation_id_is_answered_for_under_its_id() {
+    for (updated, destroyed) in [("updated", "destroyed"), ("notUpdated", "notDestroyed")] {
+        let fake = Fake::with_session(json!({}), move |r| {
+            methods(r, |m, _| {
+                let mut answer = json!({"newState": "n",
+                    "created": {"a": {"id": "A"}, "b": {"id": "B"}}});
+                answer[updated] = json!({"A": {"type": "forbidden"}});
+                answer[destroyed] = if destroyed == "destroyed" {
+                    json!(["B"])
+                } else {
+                    json!({"B": {"type": "forbidden"}})
+                };
+                (m.into(), answer)
+            })
+        });
+        let mut change = Set::default();
+        change.create.insert("a".into(), json!({}));
+        change.create.insert("b".into(), json!({}));
+        change.update.insert("#a".into(), json!({"name": "x"}));
+        change.destroy.push("#b".into());
+        let answer = fake.client().set(&account(), "Mailbox", change);
+        assert!(answer.is_ok(), "{updated}: {:?}", answer.err());
+    }
+}

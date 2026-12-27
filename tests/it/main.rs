@@ -4,6 +4,9 @@
 mod fake;
 mod protocol;
 mod real;
+// The session file's protection is that of Unix, and so are these tests.
+#[cfg(unix)]
+mod signin;
 mod stalwart;
 mod tls;
 mod transport;

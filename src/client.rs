@@ -182,7 +182,7 @@ pub struct Client {
     pub(crate) read_only: bool,
 }
 
-enum Failure {
+pub(crate) enum Failure {
     /// Worth another try if the request only reads; with the wait the server asked for.
     Again(Error, Option<Duration>),
     Fatal(Error),
@@ -198,7 +198,7 @@ pub(crate) enum Send<'a> {
     },
 }
 
-fn transport(e: ureq::Error) -> Failure {
+pub(crate) fn transport(e: ureq::Error) -> Failure {
     match e {
         ureq::Error::Timeout(_) => Failure::Fatal(Error::Timeout),
         ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::TimedOut => {
@@ -223,7 +223,7 @@ fn read_failure(e: std::io::Error) -> Failure {
     }
 }
 
-fn retry_after(headers: &http::HeaderMap) -> Option<Duration> {
+pub(crate) fn retry_after(headers: &http::HeaderMap) -> Option<Duration> {
     let value = headers.get(header::RETRY_AFTER)?.to_str().ok()?.trim();
     if let Ok(seconds) = value.parse() {
         return Some(Duration::from_secs(seconds));
@@ -233,7 +233,7 @@ fn retry_after(headers: &http::HeaderMap) -> Option<Duration> {
 }
 
 /// Reads at most `limit` bytes; more is an error.
-fn read_limited(body: Body, limit: u64) -> std::result::Result<Vec<u8>, Failure> {
+pub(crate) fn read_limited(body: Body, limit: u64) -> std::result::Result<Vec<u8>, Failure> {
     let mut out = Vec::new();
     body.into_reader()
         .take(limit.saturating_add(1))
@@ -294,6 +294,35 @@ fn tls_roots(ca_pem: Option<&[u8]>) -> Result<ureq::tls::RootCerts> {
     })
 }
 
+impl From<Failure> for Error {
+    fn from(failure: Failure) -> Error {
+        match failure {
+            Failure::Again(e, _) | Failure::Fatal(e) => e,
+        }
+    }
+}
+
+/// The HTTP client of everything that carries a secret: no redirect is followed by it, no proxy taken.
+pub(crate) fn agent(ca_pem: Option<&[u8]>, timeout: Duration) -> Result<ureq::Agent> {
+    Ok(ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .user_agent(USER_AGENT)
+        // Statuses and redirects are judged here.
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        // A proxy from the environment would see the login of a plain http loopback request.
+        .proxy(None)
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .unversioned_rustls_crypto_provider(ring_provider())
+                .root_certs(tls_roots(ca_pem)?)
+                .build(),
+        )
+        .build()
+        .into())
+}
+
 impl Client {
     /// Opens the session.
     pub fn connect(login: &Login) -> Result<Client> {
@@ -322,23 +351,7 @@ impl Client {
                 format!("Bearer {}", token.expose())
             }
         };
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(login.timeout))
-            .user_agent(USER_AGENT)
-            // Statuses and redirects are judged here.
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .max_redirects_will_error(false)
-            // A proxy from the environment would see the login of a plain http loopback request.
-            .proxy(None)
-            .tls_config(
-                ureq::tls::TlsConfig::builder()
-                    .unversioned_rustls_crypto_provider(ring_provider())
-                    .root_certs(tls_roots(login.ca_pem.as_deref())?)
-                    .build(),
-            )
-            .build()
-            .into();
+        let agent = agent(login.ca_pem.as_deref(), login.timeout)?;
         let mut client = Client {
             agent,
             authorization,

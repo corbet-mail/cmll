@@ -39,6 +39,10 @@ A `Login` is basic (`Login::basic`, also the master form `admin%user`) or a bear
 | `max_answer` | largest answer to a method call | 64 MiB |
 | `retry` | repeats of a read, and the first wait | 3, 1 s doubled each time |
 
+## Signing in at an identity provider
+
+`signin` takes the place of a stored password: the device authorization grant (RFC 8628) as a public client, and a session file (0600, in a folder 0700) that several programs share and renew once. A program offers two commands of its own (`SignIn::start` and `Pending::wait`; `Session::sign_out`) and asks `Session::login` for a bearer `Login` wherever it used a password. `signin::default_path` is the file they share when none is configured. The module's documentation has the example and the rules: where a token may go, what is refused, and what a lost answer costs.
+
 ## Rules it keeps
 
 - https only; plain http only to a loopback address. A redirect is followed only on the same origin, and never for a `POST`. No proxy is taken from the environment.
@@ -61,7 +65,7 @@ A `Login` is basic (`Login::basic`, also the master form `admin%user`) or a bear
 
     cargo test --locked
 
-The tests in `tests/it/real.rs` run against a throwaway Stalwart on the loopback address and are skipped, saying so, unless both are set:
+The tests in `tests/it/real.rs`, and one of `tests/it/signin.rs`, run against a throwaway Stalwart on the loopback address and are skipped, saying so, unless both are set:
 
 | Variable | Program |
 |---|---|

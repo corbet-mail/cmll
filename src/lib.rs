@@ -22,6 +22,7 @@ mod login;
 pub mod mail;
 mod objects;
 mod origin;
+pub mod signin;
 
 pub use client::{Account, AccountId, Call, Client, Limits, Response};
 pub use error::{Error, MethodError, Result};

@@ -43,6 +43,8 @@ pub enum Reply {
     Drop,
     /// Nothing is said for this long.
     Stall(Duration),
+    /// An answer that never ends.
+    Endless,
 }
 
 pub fn status(status: u16) -> Reply {
@@ -141,6 +143,11 @@ impl Fake {
                             let _ = stream.write_all(&body);
                         }
                         Reply::Stall(time) => std::thread::sleep(time),
+                        Reply::Endless => {
+                            let _ =
+                                stream.write_all(b"HTTP/1.1 200 X\r\nConnection: close\r\n\r\n");
+                            while stream.write_all(&[b' '; 8192]).is_ok() {}
+                        }
                         Reply::Answer {
                             status,
                             headers,

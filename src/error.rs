@@ -50,6 +50,14 @@ pub enum Error {
     },
     /// Writing a download to its destination failed.
     Io(std::io::Error),
+    /// There is no session file: [`crate::signin`] has not been used here, or was signed out.
+    NotSignedIn,
+    /// The identity provider no longer takes the refresh token; only a new sign-in helps.
+    SignInAgain,
+    /// The sign-in at the identity provider did not succeed.
+    SignIn(String),
+    /// The session file, its folder or its lock is not as it has to be.
+    SessionFile(String),
 }
 
 /// A method call the server answered with `error` (RFC 8620 section 3.6.2).
@@ -121,6 +129,10 @@ impl fmt::Display for Error {
             ),
             Error::Partial { cause, .. } => write!(f, "only a part was changed, then: {cause}"),
             Error::Io(e) => write!(f, "writing failed: {}", e.kind()),
+            Error::NotSignedIn => f.write_str("not signed in"),
+            Error::SignInAgain => f.write_str("the sign-in has ended: sign in again"),
+            Error::SignIn(why) => write!(f, "sign-in failed: {why}"),
+            Error::SessionFile(why) => write!(f, "session file: {why}"),
         }
     }
 }

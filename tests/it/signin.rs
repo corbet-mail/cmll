@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const SCOPES: [&str; 2] = ["openid", "offline_access"];
+/// The server of the sessions that no request is sent to.
+const SERVER: &str = "http://127.0.0.1:9";
 
 #[derive(Default)]
 struct State {
@@ -174,7 +176,7 @@ impl Idp {
             "issued_at": unix(),
             "expires_at": unix() + valid,
         }));
-        Session::open(&dir.file()).unwrap()
+        Session::open(&dir.file(), SERVER).unwrap()
     }
 }
 
@@ -259,7 +261,7 @@ fn no_secret(text: &str) {
 #[test]
 fn a_sign_in_waits_as_told_and_serves_the_server_it_names() {
     let idp = provider();
-    idp.state().polls = ["authorization_pending", "slow_down"].into();
+    idp.state().polls = ["slow_down", "authorization_pending"].into();
     let mail = Fake::with_session(json!({}), |_| fake::status(404));
     let dir = Dir::new("flow");
     let sign_in = SignIn::new(
@@ -281,9 +283,9 @@ fn a_sign_in_waits_as_told_and_serves_the_server_it_names() {
     );
     no_secret(&format!("{pending:?}{sign_in:?}"));
     let session = pending.wait().unwrap();
-    // 1 s before each of the first two polls, 1 + 5 s before the third.
+    // 1 s before the first poll, 1 + 5 s before each of the two after `slow_down`.
     assert!(
-        begun.elapsed() >= Duration::from_secs(8),
+        begun.elapsed() >= Duration::from_secs(13),
         "{:?}",
         begun.elapsed()
     );
@@ -316,11 +318,14 @@ fn a_sign_in_waits_as_told_and_serves_the_server_it_names() {
     assert_eq!(idp.state().revoked, ["refresh-secret-2"]);
     assert!(!dir.file().exists());
     assert!(matches!(
-        Session::open(&dir.file()),
+        Session::open(&dir.file(), &mail.url),
         Err(Error::NotSignedIn)
     ));
     let nowhere = dir.0.join("none/session.json");
-    assert!(matches!(Session::open(&nowhere), Err(Error::NotSignedIn)));
+    assert!(matches!(
+        Session::open(&nowhere, SERVER),
+        Err(Error::NotSignedIn)
+    ));
     assert!(!dir.0.join("none").exists());
 }
 
@@ -616,7 +621,7 @@ fn a_file_or_folder_that_others_could_have_read_or_changed_is_refused() {
         let e = session.login().unwrap_err();
         assert!(matches!(e, Error::SessionFile(_)), "{what}: {e}");
         no_secret(&e.to_string());
-        assert!(Session::open(&file).is_err(), "{what}");
+        assert!(Session::open(&file, SERVER).is_err(), "{what}");
     };
     mode(&file, 0o640);
     refused("group");
@@ -646,7 +651,7 @@ fn a_file_or_folder_that_others_could_have_read_or_changed_is_refused() {
     std::os::unix::fs::symlink(&folder, &link).unwrap();
     let through = link.join("session.json");
     assert!(matches!(
-        Session::open(&through),
+        Session::open(&through, SERVER),
         Err(Error::SessionFile(_))
     ));
 
@@ -672,7 +677,8 @@ fn another_program_signs_in_with_the_same_file() {
     let Some(file) = std::env::var_os("CMLL_TEST_SESSION") else {
         return;
     };
-    Session::open(Path::new(&file)).unwrap().login().unwrap();
+    let session = Session::open(Path::new(&file), SERVER).unwrap();
+    session.login().unwrap();
 }
 
 fn another_program(file: &Path) -> Child {
@@ -841,4 +847,207 @@ fn the_mail_server_takes_the_token_of_a_session() {
         Client::connect(&wrong),
         Err(Error::Unauthorized { .. })
     ));
+}
+
+#[test]
+fn faults_of_the_provider_while_polling_are_waited_out() {
+    let polls: Arc<Mutex<Vec<Instant>>> = Arc::default();
+    let seen = polls.clone();
+    let idp = provider_with(move |_, request, _| {
+        if request.path != "/token" {
+            return None;
+        }
+        let mut seen = seen.lock().unwrap();
+        seen.push(Instant::now());
+        match seen.len() {
+            1 => Some(fake::status(502)),
+            2 => Some(Reply::Drop),
+            3 => Some(refusal("authorization_pending")),
+            _ => None,
+        }
+    });
+    let dir = Dir::new("faults");
+    idp.sign_in().start(&dir.file()).unwrap().wait().unwrap();
+    let polls = polls.lock().unwrap();
+    assert_eq!(polls.len(), 4);
+    assert!(polls[2] - polls[1] >= Duration::from_secs(4));
+    // Back to the provider's interval after an answer.
+    assert!(polls[3] - polls[2] < Duration::from_secs(4));
+}
+
+fn new_file(dir: &Dir) -> PathBuf {
+    dir.file().with_extension("json.new")
+}
+
+/// A new file as a write leaves it that was synced and not renamed.
+fn left_behind(dir: &Dir, serial: u64, token: &str) -> Value {
+    let mut stored = dir.stored();
+    stored["serial"] = serial.into();
+    stored["refresh_token"] = token.into();
+    stored["access_token"] = token.into();
+    std::fs::write(new_file(dir), stored.to_string()).unwrap();
+    mode(&new_file(dir), 0o600);
+    stored
+}
+
+#[test]
+fn a_new_token_that_could_not_be_renamed_is_taken_over() {
+    let dir = Dir::new("rename");
+    let file = dir.file();
+    let idp = provider_with(move |_, request, _| {
+        if request.path == "/token" {
+            // Nothing can be renamed over a folder.
+            std::fs::remove_file(&file).unwrap();
+            std::fs::create_dir(&file).unwrap();
+        }
+        None
+    });
+    let session = idp.signed_in(&dir, 0);
+    let before = dir.stored();
+    let e = session.login().unwrap_err();
+    assert!(matches!(e, Error::SessionFile(_)), "{e}");
+    assert!(session.login().is_err());
+    assert!(new_file(&dir).exists(), "the only copy of the new token");
+    std::fs::remove_dir(dir.file()).unwrap();
+    dir.write(&before);
+    session.login().unwrap();
+    assert_eq!(dir.stored()["refresh_token"], "refresh-secret-2");
+    assert_eq!(idp.asked("/token").len(), 1);
+    assert!(!new_file(&dir).exists());
+}
+
+#[test]
+fn a_new_file_left_behind_is_taken_only_if_whole_private_and_newer() {
+    let idp = provider();
+    let dir = Dir::new("behind");
+    let session = idp.signed_in(&dir, 3600);
+    let mut current = dir.stored();
+    current["serial"] = 5.into();
+    dir.write(&current);
+    let kept = |what: &str| {
+        session.login().unwrap();
+        assert_eq!(dir.stored(), current, "{what}");
+        assert!(std::fs::symlink_metadata(new_file(&dir)).is_err(), "{what}");
+    };
+
+    left_behind(&dir, 4, "older");
+    kept("older");
+    left_behind(&dir, 5, "as old");
+    kept("as old");
+    let whole = left_behind(&dir, 6, "unfinished").to_string();
+    std::fs::write(new_file(&dir), &whole[..whole.len() - 1]).unwrap();
+    kept("unfinished");
+    std::fs::write(new_file(&dir), [b' '; 100]).unwrap();
+    kept("only tried");
+    left_behind(&dir, 6, "open");
+    mode(&new_file(&dir), 0o640);
+    kept("others can read it");
+    let aside = dir.0.join("state/aside");
+    left_behind(&dir, 6, "linked");
+    std::fs::rename(new_file(&dir), &aside).unwrap();
+    std::os::unix::fs::symlink(&aside, new_file(&dir)).unwrap();
+    kept("a link");
+    std::fs::hard_link(&aside, new_file(&dir)).unwrap();
+    kept("a second name");
+
+    // As a kill between the sync and the rename leaves it.
+    let newer = left_behind(&dir, 6, "newer");
+    let again = Session::open(&dir.file(), SERVER).unwrap();
+    assert_eq!(dir.stored(), newer);
+    again.login().unwrap();
+    assert!(!new_file(&dir).exists());
+    assert!(idp.asked("/token").is_empty());
+
+    // A sign-in that could not be renamed is not lost to the next one, which revokes it.
+    left_behind(&dir, 7, "newest");
+    idp.sign_in().start(&dir.file()).unwrap().wait().unwrap();
+    assert_eq!(idp.state().revoked, ["newest"]);
+}
+
+#[test]
+fn a_new_sign_in_revokes_the_token_it_replaces() {
+    let idp = provider();
+    let dir = Dir::new("replaced");
+    idp.signed_in(&dir, 3600);
+    idp.sign_in().start(&dir.file()).unwrap().wait().unwrap();
+    assert_eq!(idp.state().revoked, ["refresh-secret-1"]);
+    assert_eq!(dir.stored()["refresh_token"], "refresh-secret-2");
+    assert_eq!(dir.stored()["serial"], 1);
+}
+
+#[test]
+fn a_refused_token_does_not_remove_a_file_that_holds_another() {
+    let dir = Dir::new("changed");
+    let file = dir.file();
+    let idp = provider_with(move |_, request, _| {
+        (request.path == "/token").then(|| {
+            let text = std::fs::read_to_string(&file).unwrap();
+            std::fs::write(&file, text.replace("refresh-secret-1", "another")).unwrap();
+            refusal("invalid_grant")
+        })
+    });
+    let session = idp.signed_in(&dir, 0);
+    let e = session.login().unwrap_err();
+    assert!(matches!(e, Error::SessionFile(_)), "{e}");
+    assert_eq!(dir.stored()["refresh_token"], "another");
+}
+
+#[test]
+fn an_open_session_does_not_follow_the_file_elsewhere() {
+    let idp = provider();
+    let dir = Dir::new("elsewhere");
+    idp.signed_in(&dir, 3600);
+    let mut stored = dir.stored();
+    stored["subject"] = "one".into();
+    dir.write(&stored);
+    for other in ["http://127.0.0.1:10", "http://127.0.0.1:9/path"] {
+        let e = Session::open(&dir.file(), other).err().unwrap();
+        assert!(matches!(e, Error::SessionFile(_)), "{e}");
+    }
+    let session = Session::open(&dir.file(), "http://127.0.0.1:9/").unwrap();
+    for (key, value) in [
+        ("server", json!("http://127.0.0.1:10")),
+        ("issuer", json!("http://127.0.0.1:10")),
+        ("client_id", json!("another")),
+        ("subject", json!("two")),
+        ("subject", Value::Null),
+    ] {
+        let mut changed = stored.clone();
+        changed[key] = value;
+        dir.write(&changed);
+        let e = session.login().err().unwrap();
+        assert!(matches!(e, Error::SessionFile(_)), "{key}: {e}");
+        no_secret(&e.to_string());
+        assert!(session.clone().sign_out().is_err(), "{key}");
+        assert_eq!(dir.stored(), changed, "{key}");
+        assert_eq!(session.server(), SERVER);
+    }
+    assert!(idp.server.requests().is_empty());
+}
+
+#[test]
+fn a_refresh_that_answers_for_another_person_is_refused() {
+    use base64::Engine as _;
+    let who: Arc<Mutex<&str>> = Arc::new(Mutex::new("one"));
+    let named = who.clone();
+    let idp = provider_with(move |state, request, _| {
+        (request.path == "/token").then(|| {
+            let claims = json!({ "sub": *named.lock().unwrap() }).to_string();
+            let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims);
+            let mut answer = state.tokens();
+            answer["id_token"] = format!("e30.{claims}.sig").into();
+            fake::reply(answer)
+        })
+    });
+    let dir = Dir::new("person");
+    let session = idp.sign_in().start(&dir.file()).unwrap().wait().unwrap();
+    assert_eq!(dir.stored()["subject"], "one");
+    let login = session.login().unwrap();
+    session.login_after_refusal(&login).unwrap();
+    let before = dir.stored();
+    *who.lock().unwrap() = "two";
+    let login = session.login().unwrap();
+    let e = session.login_after_refusal(&login).unwrap_err();
+    assert!(e.to_string().contains("another person"), "{e}");
+    assert_eq!(dir.stored(), before);
 }

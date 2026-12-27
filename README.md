@@ -41,7 +41,7 @@ A `Login` is basic (`Login::basic`, also the master form `admin%user`) or a bear
 
 ## Signing in at an identity provider
 
-`signin` takes the place of a stored password: the device authorization grant (RFC 8628) as a public client, and a session file (0600, in a folder 0700) that several programs share and renew once. A program offers two commands of its own (`SignIn::start` and `Pending::wait`; `Session::sign_out`) and asks `Session::login` for a bearer `Login` wherever it used a password. `signin::default_path` is the file they share when none is configured. The module's documentation has the example and the rules: where a token may go, what is refused, and what a lost answer costs.
+`signin` takes the place of a stored password: the device authorization grant (RFC 8628) as a public client, and a session file (0600, in a folder 0700) that several programs share and renew once. `Session::open(path, server)` takes the server the program is configured for and refuses a session for another one. A program offers two commands of its own (`SignIn::start` and `Pending::wait`; `Session::sign_out`) and asks `Session::login` for a bearer `Login` wherever it used a password. `signin::default_path` is the file they share when none is configured. The module's documentation has the example and the rules: where a token may go, what is refused, and what a lost answer costs.
 
 ## Rules it keeps
 

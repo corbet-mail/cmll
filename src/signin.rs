@@ -24,7 +24,8 @@
 //! pending.wait()?;
 //!
 //! // Every other command, and each question to an MCP server. It never starts a sign-in.
-//! let session = match Session::open(&path) {
+//! // The server is the one of the configuration: a session for another one is refused.
+//! let session = match Session::open(&path, "https://mail.example.org") {
 //!     Err(Error::NotSignedIn) => return Ok(println!("not signed in: run `tool sign-in`")),
 //!     other => other?,
 //! };
@@ -56,11 +57,21 @@
 //! - https only, plain http to loopback; no redirect is followed, no proxy taken.
 //! - The access token is handed out only as a [`Login`] for the server address in the session file.
 //!   The refresh token goes only to the token and revocation endpoints of the issuer.
+//! - An open [`Session`] stays with what it was opened for. If the file then names another server,
+//!   issuer or client, or another person, that is an error, never a silent switch. A person is told
+//!   by the `sub` of the ID token, which providers give when `openid` is among the scopes; without
+//!   an ID token a change of person is not noticed.
+//! - A new sign-in over an old session asks the provider to revoke the old refresh token, once the
+//!   new session is written; nothing reports whether that worked.
 //! - A refresh request is sent once. If its answer is lost after the provider has replaced the
 //!   token, the old one stays in the file, and unless the provider takes it a second time only a new
-//!   sign-in helps. The same holds for a program that is killed between the answer and the write.
-//!   What can be found out before (a folder that cannot be written to, a full disk) is found out
-//!   before the request.
+//!   sign-in helps. The same holds for a program that is killed before the new file is written and
+//!   synced. Once it is, the new file stays beside the session file when it cannot be renamed, and
+//!   the next read takes it over.
+//! - Before the request the new file is made, written and synced. That finds a folder that cannot
+//!   be written to and a disk that is full then. It sets no room aside: the write after the answer
+//!   can still fail, above all on a file system that compresses or copies on write, and then only a
+//!   new sign-in helps.
 //! - The file is 0600 in a folder 0700 of this user, and is refused otherwise; a link in its place is
 //!   refused. It is replaced by a synced new file renamed over it. A lock file beside it lets one
 //!   program at a time refresh. Systems other than Unix protect it only as they protect the folder.
@@ -73,6 +84,7 @@ use crate::client::{agent, read_limited, retry_after, transport};
 use crate::error::{Error, Result};
 use crate::login::{Credential, Login, Secret};
 use crate::origin::{self, Origin};
+use base64::Engine as _;
 use file::Stored;
 use serde_json::Value;
 use std::fmt;
@@ -87,6 +99,8 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const MARGIN: u64 = 60;
 /// The longest a device code is waited for (seconds).
 const LONGEST_CODE: u64 = 1800;
+/// Faults while polling do not make the wait longer than this, unless the provider asks for more.
+const LONGEST_BACKOFF: Duration = Duration::from_secs(30);
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
 /// The session file every tool uses unless told otherwise: `cmll/session.json` under
@@ -231,6 +245,51 @@ impl fmt::Debug for SignIn {
     }
 }
 
+/// How long to wait before the next poll.
+struct Pace {
+    /// What the provider asks for.
+    interval: Duration,
+    /// Longer than that after faults, until a good answer.
+    wait: Duration,
+    /// The wait the provider named with the last fault.
+    named: Duration,
+}
+
+impl Pace {
+    fn new(interval: Duration) -> Pace {
+        Pace {
+            interval,
+            wait: interval,
+            named: Duration::ZERO,
+        }
+    }
+
+    fn answered(&mut self) {
+        self.wait = self.interval;
+        self.named = Duration::ZERO;
+    }
+
+    /// RFC 8628 section 3.5: 5 s more, for this and all later polls.
+    fn slow_down(&mut self) {
+        self.interval = self.interval.saturating_add(Duration::from_secs(5));
+        self.answered();
+    }
+
+    fn fault(&mut self, named: Option<Duration>) {
+        let most = LONGEST_BACKOFF.max(self.interval);
+        self.wait = self.wait.saturating_mul(2).min(most);
+        self.named = named.unwrap_or_default();
+    }
+
+    /// `None` when the code runs out first. A backoff that would reach past that is cut to what the
+    /// provider asks for, so that there is a last poll.
+    fn next(&self, left: Duration) -> Option<Duration> {
+        let least = self.interval.max(self.named);
+        let wait = self.wait.max(least);
+        [wait, least].into_iter().find(|w| *w < left)
+    }
+}
+
 /// A sign-in the person has yet to approve. [`Pending::address`] and [`Pending::code`] are to be
 /// shown; both hold only printable ASCII, so they may go to a terminal as they are.
 pub struct Pending {
@@ -278,34 +337,28 @@ impl Pending {
             ("device_code", self.device_code.expose()),
             ("client_id", &self.sign_in.client_id),
         ];
-        let mut interval = self.interval;
+        let mut pace = Pace::new(self.interval);
         let answer = loop {
-            if interval >= self.expires_in() {
-                return Err(expired());
-            }
-            std::thread::sleep(interval);
+            let wait = pace.next(self.expires_in()).ok_or_else(expired)?;
+            std::thread::sleep(wait);
             let answer = match self.provider.post(&endpoint, &form) {
                 Ok(answer) => answer,
                 // RFC 8628 section 3.5: ask less often after a request that did not get through.
                 Err(Error::Timeout | Error::Transport(_)) => {
-                    interval = interval.saturating_mul(2);
+                    pace.fault(None);
                     continue;
                 }
                 Err(e) => return Err(e),
             };
             match (answer.status, answer.error()) {
                 (200, _) => break answer,
-                (400 | 401, "authorization_pending") => {}
-                (400 | 401, "slow_down") => interval += Duration::from_secs(5),
+                (400 | 401, "authorization_pending") => pace.answered(),
+                (400 | 401, "slow_down") => pace.slow_down(),
                 (400 | 401, "access_denied") => {
                     return Err(Error::SignIn("it was denied".to_owned()));
                 }
                 (400 | 401, "expired_token") => return Err(expired()),
-                (429 | 503, _) => {
-                    interval = interval
-                        .saturating_mul(2)
-                        .max(answer.retry_after.unwrap_or_default());
-                }
+                (429 | 500..=599, _) => pace.fault(answer.retry_after),
                 _ => return Err(answer.refusal()),
             }
         };
@@ -318,24 +371,31 @@ impl Pending {
         })?;
         let (access, lifetime) = tokens.access?;
         let issued_at = now();
-        let stored = Stored {
+        let mut stored = Stored {
             issuer: self.provider.issuer.clone(),
             client_id: self.sign_in.client_id.clone(),
             server: self.sign_in.server.clone(),
             refresh,
             access,
+            subject: tokens.subject,
+            serial: 1,
             issued_at,
             expires_at: issued_at.saturating_add(lifetime),
         };
         let transport = self.sign_in.transport;
-        file::lock(&self.file, true, transport.lock_wait())?
-            .reserve()?
-            .commit(&stored)?;
-        Ok(Session {
-            path: self.file,
-            server: stored.server,
-            transport,
-        })
+        let locked = file::lock(&self.file, true, transport.lock_wait())?;
+        // One that cannot be read is replaced all the same.
+        let old = locked.read().ok();
+        if let Some(old) = &old {
+            stored.serial = old.serial.saturating_add(1);
+        }
+        locked.reserve()?.commit(&stored)?;
+        drop(locked);
+        if let Some(old) = old.filter(|o| o.refresh.expose() != stored.refresh.expose()) {
+            // Best effort: the new session is there whatever the provider says.
+            let _ = revoke(&old, &transport);
+        }
+        Ok(Session::of(self.file, stored, transport))
     }
 }
 
@@ -362,19 +422,56 @@ pub enum Revocation {
 pub struct Session {
     path: PathBuf,
     server: String,
+    issuer: String,
+    client_id: String,
+    subject: Option<String>,
     transport: Transport,
 }
 
 impl Session {
-    /// [`Error::NotSignedIn`] where there is no file. Nothing is sent.
-    pub fn open(path: &Path) -> Result<Session> {
+    /// `expected_server` is the server the program is configured for; a session for another one is
+    /// refused (a trailing `/` apart). [`Error::NotSignedIn`] where there is no file. Nothing is
+    /// sent.
+    pub fn open(path: &Path, expected_server: &str) -> Result<Session> {
         let transport = Transport::new();
         let stored = file::lock(path, false, transport.lock_wait())?.read()?;
-        Ok(Session {
-            path: path.to_owned(),
+        if !same_server(&stored.server, expected_server) {
+            return Err(Error::SessionFile(
+                "it is signed in for another server than this one: sign in again".to_owned(),
+            ));
+        }
+        Ok(Session::of(path.to_owned(), stored, transport))
+    }
+
+    fn of(path: PathBuf, stored: Stored, transport: Transport) -> Session {
+        Session {
+            path,
             server: stored.server,
+            issuer: stored.issuer,
+            client_id: stored.client_id,
+            subject: stored.subject,
             transport,
-        })
+        }
+    }
+
+    /// The file as it is now, refused unless it still holds what this session was opened for.
+    fn stored(&self, locked: &file::Locked) -> Result<Stored> {
+        let stored = locked.read()?;
+        let other = |what: &str| {
+            Err(Error::SessionFile(format!(
+                "it has since been signed in {what}: nothing of it is used"
+            )))
+        };
+        if !same_server(&stored.server, &self.server)
+            || stored.issuer != self.issuer
+            || stored.client_id != self.client_id
+        {
+            return other("for another server, issuer or client");
+        }
+        if self.subject.is_some() && stored.subject != self.subject {
+            return other("by another person");
+        }
+        Ok(stored)
     }
 
     /// Trust exactly these certificate authorities (PEM) for the provider. For the server see
@@ -411,7 +508,7 @@ impl Session {
 
     fn fresh(&self, refused: Option<&Secret>) -> Result<Login> {
         let locked = file::lock(&self.path, false, self.transport.lock_wait())?;
-        let mut stored = locked.read()?;
+        let mut stored = self.stored(&locked)?;
         let at = now();
         let usable = !stored.access.expose().is_empty()
             && refused.is_none_or(|r| r.expose() != stored.access.expose())
@@ -436,6 +533,12 @@ impl Session {
         )?;
         if matches!(answer.status, 400 | 401) && answer.error() == "invalid_grant" {
             drop(slot);
+            // Only the token that was refused goes: a file that holds another one is left.
+            if locked.read()?.refresh.expose() != stored.refresh.expose() {
+                return Err(Error::SessionFile(
+                    "it was changed while its token was renewed: try again".to_owned(),
+                ));
+            }
             locked.remove()?;
             return Err(Error::SignInAgain);
         }
@@ -443,6 +546,15 @@ impl Session {
             return Err(answer.refusal());
         }
         let tokens = Tokens::of(&answer.json()?);
+        match (&stored.subject, tokens.subject) {
+            (Some(known), Some(named)) if *known != named => {
+                return Err(Error::SignIn(
+                    "the provider answered for another person: sign in again".to_owned(),
+                ));
+            }
+            (None, named) => stored.subject = named,
+            _ => {}
+        }
         if let Some(refresh) = tokens.refresh {
             stored.refresh = refresh;
         }
@@ -452,6 +564,7 @@ impl Session {
             Err(e) => (Secret::new(""), 0, Some(e)),
         };
         stored.access = access;
+        stored.serial = stored.serial.saturating_add(1);
         stored.issued_at = now();
         stored.expires_at = stored.issued_at.saturating_add(lifetime);
         slot.commit(&stored)?;
@@ -464,26 +577,8 @@ impl Session {
     /// Takes the refresh token back where the provider offers it, then removes the file.
     pub fn sign_out(self) -> Result<Revocation> {
         let locked = file::lock(&self.path, false, self.transport.lock_wait())?;
-        let stored = locked.read()?;
-        let revoke = || -> Result<Revocation> {
-            let provider = Provider::discover(&stored.issuer, &self.transport)?;
-            let Some(endpoint) = provider.endpoint("revocation_endpoint")? else {
-                return Ok(Revocation::NotOffered);
-            };
-            let answer = provider.post(
-                &endpoint,
-                &[
-                    ("token", stored.refresh.expose()),
-                    ("token_type_hint", "refresh_token"),
-                    ("client_id", &stored.client_id),
-                ],
-            )?;
-            if answer.status != 200 {
-                return Err(answer.refusal());
-            }
-            Ok(Revocation::Revoked)
-        };
-        let outcome = revoke().unwrap_or_else(Revocation::Failed);
+        let stored = self.stored(&locked)?;
+        let outcome = revoke(&stored, &self.transport).unwrap_or_else(Revocation::Failed);
         locked.remove()?;
         Ok(outcome)
     }
@@ -493,6 +588,42 @@ impl fmt::Debug for Session {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Session").finish_non_exhaustive()
     }
+}
+
+/// Takes the refresh token of a session back, where its provider offers that.
+fn revoke(stored: &Stored, how: &Transport) -> Result<Revocation> {
+    let provider = Provider::discover(&stored.issuer, how)?;
+    let Some(endpoint) = provider.endpoint("revocation_endpoint")? else {
+        return Ok(Revocation::NotOffered);
+    };
+    let answer = provider.post(
+        &endpoint,
+        &[
+            ("token", stored.refresh.expose()),
+            ("token_type_hint", "refresh_token"),
+            ("client_id", &stored.client_id),
+        ],
+    )?;
+    if answer.status != 200 {
+        return Err(answer.refusal());
+    }
+    Ok(Revocation::Revoked)
+}
+
+fn same_server(a: &str, b: &str) -> bool {
+    a.strip_suffix('/').unwrap_or(a) == b.strip_suffix('/').unwrap_or(b)
+}
+
+/// The `sub` of an ID token. The token comes straight from the token endpoint, so its signature is
+/// not looked at (OpenID Connect Core 3.1.3.7).
+fn subject(id_token: &str) -> Option<String> {
+    let claims = id_token.split('.').nth(1)?;
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(claims.trim_end_matches('='))
+        .ok()?;
+    let claims: Value = serde_json::from_slice(&claims).ok()?;
+    let sub = claims["sub"].as_str()?;
+    (!sub.is_empty()).then(|| sub.to_owned())
 }
 
 /// An identity provider whose discovery document has been read.
@@ -658,6 +789,8 @@ fn seconds(value: &Value) -> Option<u64> {
 /// the rest.
 struct Tokens {
     refresh: Option<Secret>,
+    /// Whose tokens they are, where the answer has an ID token.
+    subject: Option<String>,
     /// The access token and the seconds it holds.
     access: Result<(Secret, u64)>,
 }
@@ -676,6 +809,7 @@ impl Tokens {
         let lifetime = seconds(&v["expires_in"]).unwrap_or(300).min(86_400);
         Tokens {
             refresh: token("refresh_token"),
+            subject: v["id_token"].as_str().and_then(subject),
             access: token("access_token")
                 .filter(|_| bearer)
                 .map(|t| (t, lifetime))
@@ -683,5 +817,33 @@ impl Tokens {
                     Error::Protocol("the provider gave no usable access token".to_owned())
                 }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn faults_wait_no_longer_than_half_a_minute_and_slow_down_stays() {
+        let s = Duration::from_secs;
+        let left = s(1800);
+        let mut pace = Pace::new(s(5));
+        for expected in [10, 20, 30, 30] {
+            pace.fault(None);
+            assert_eq!(pace.next(left), Some(s(expected)));
+        }
+        pace.answered();
+        assert_eq!(pace.next(left), Some(s(5)));
+        pace.slow_down();
+        pace.fault(None);
+        pace.answered();
+        assert_eq!(pace.next(left), Some(s(10)));
+        pace.fault(Some(s(90)));
+        assert_eq!(pace.next(left), Some(s(90)));
+        assert_eq!(pace.next(s(60)), None, "not sooner than the provider says");
+        pace.fault(None);
+        assert_eq!(pace.next(s(15)), Some(s(10)), "a last poll");
+        assert_eq!(pace.next(s(10)), None);
     }
 }

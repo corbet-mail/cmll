@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 /// A longer file is not a session file.
 const LARGEST: u64 = 1024 * 1024;
-/// Set aside on the disk before a refresh token is spent.
-const RESERVED: usize = 64 * 1024;
+/// Written to the new file before a refresh token is spent, to find out whether that works at all.
+const TRIED: usize = 64 * 1024;
 
 pub(super) struct Stored {
     pub issuer: String,
@@ -24,6 +24,10 @@ pub(super) struct Stored {
     pub refresh: Secret,
     /// Empty when there is none.
     pub access: Secret,
+    /// The `sub` of the ID token, where the provider gave one: whose session this is.
+    pub subject: Option<String>,
+    /// One more with each write: of two files the higher one is the newer, whatever the clock says.
+    pub serial: u64,
     /// Seconds since 1970, by this machine's clock.
     pub issued_at: u64,
     pub expires_at: u64,
@@ -130,6 +134,14 @@ fn check_file(_: &fs::Metadata, _: &fs::Metadata, _: u32) -> Result<()> {
     Ok(())
 }
 
+/// What is at the path of a session file, or of its new one.
+enum Found {
+    Nothing,
+    /// Not as it has to be, or not written to its end.
+    Refused(Error),
+    Whole(Box<Stored>, File),
+}
+
 /// The session file while this process holds its lock.
 pub(super) struct Locked {
     path: PathBuf,
@@ -187,45 +199,98 @@ pub(super) fn lock(path: &Path, create: bool, wait: Duration) -> Result<Locked> 
 
 impl Locked {
     pub(super) fn read(&self) -> Result<Stored> {
-        let named = match fs::symlink_metadata(&self.path) {
+        self.settle()?;
+        match self.look(&self.path)? {
+            Found::Nothing => Err(Error::NotSignedIn),
+            Found::Refused(e) => Err(e),
+            Found::Whole(stored, _) => Ok(*stored),
+        }
+    }
+
+    /// Opens and checks a file. An error means that it could not be looked at, which says nothing
+    /// about what it holds.
+    fn look(&self, path: &Path) -> Result<Found> {
+        let unread = |e: std::io::Error| failed("it cannot be read", &e);
+        let named = match fs::symlink_metadata(path) {
             Ok(m) => m,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Err(Error::NotSignedIn),
-            Err(e) => return Err(failed("it cannot be read", &e)),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Found::Nothing),
+            Err(e) => return Err(unread(e)),
         };
         if !named.is_file() {
-            return Err(refused("it is a link or no file"));
+            return Ok(Found::Refused(refused("it is a link or no file")));
         }
-        let mut file = File::open(&self.path).map_err(|e| failed("it cannot be read", &e))?;
-        let open = file
-            .metadata()
-            .map_err(|e| failed("it cannot be read", &e))?;
-        check_file(&named, &open, self.me)?;
+        // Elsewhere than on Unix only a file opened for writing can be synced.
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(cfg!(not(unix)))
+            .open(path)
+            .map_err(unread)?;
+        let open = file.metadata().map_err(unread)?;
+        if let Err(e) = check_file(&named, &open, self.me) {
+            return Ok(Found::Refused(e));
+        }
         let mut raw = Vec::new();
         (&mut file)
             .take(LARGEST)
             .read_to_end(&mut raw)
-            .map_err(|e| failed("it cannot be read", &e))?;
-        parse(&raw).ok_or_else(|| refused("it is damaged or of another version: sign in again"))
+            .map_err(unread)?;
+        Ok(match parse(&raw) {
+            Some(stored) => Found::Whole(Box::new(stored), file),
+            None => Found::Refused(refused(
+                "it is damaged or of another version: sign in again",
+            )),
+        })
     }
 
-    /// Makes the new file and sets its room aside, so that a full disk or a folder that cannot be
-    /// written to is found before anything is spent that only this file can keep.
-    pub(super) fn reserve(&self) -> Result<Slot<'_>> {
+    /// Deals with a new file that a write left behind. One that is whole, as the session file has to
+    /// be, and newer than it takes its place: it may hold the only copy of a refresh token. Any
+    /// other is removed. While the session file itself is refused, both are left alone.
+    fn settle(&self) -> Result<()> {
         let new = beside(&self.path, ".new");
-        let not_written = |e: std::io::Error| failed("it cannot be written", &e);
-        match fs::remove_file(&new) {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(not_written(e)),
+        let (stored, file) = match self.look(&new)? {
+            Found::Nothing => return Ok(()),
+            Found::Refused(_) => return discard(&new),
+            Found::Whole(stored, file) => (stored, file),
+        };
+        match self.look(&self.path)? {
+            Found::Refused(_) => Ok(()),
+            Found::Whole(old, _) if old.serial >= stored.serial => discard(&new),
+            Found::Whole(..) | Found::Nothing => {
+                // Its writer may have been killed before it was synced.
+                file.sync_all()
+                    .map_err(|e| failed("it cannot be written", &e))?;
+                self.replace(&new)
+            }
         }
+    }
+
+    fn replace(&self, new: &Path) -> Result<()> {
+        fs::rename(new, &self.path).map_err(|e| failed("it cannot be written", &e))?;
+        #[cfg(unix)]
+        File::open(folder(&self.path))
+            .and_then(|d| d.sync_all())
+            .map_err(|e| failed("its folder cannot be synced", &e))?;
+        Ok(())
+    }
+
+    /// Makes the new file and writes to it, so that a folder that cannot be written to, or a disk
+    /// that is full now, is found before anything is spent that only this file can keep. This sets
+    /// no room aside: on a file system that compresses or copies on write the later write needs
+    /// room of its own.
+    pub(super) fn reserve(&self) -> Result<Slot<'_>> {
+        self.settle()?;
+        let new = beside(&self.path, ".new");
+        discard(&new)?;
+        let not_written = |e: std::io::Error| failed("it cannot be written", &e);
         let file = create_private(&new).map_err(not_written)?;
         let mut slot = Slot {
             locked: self,
             new,
             file,
+            whole: false,
         };
         slot.file
-            .write_all(&[b' '; RESERVED])
+            .write_all(&[b' '; TRIED])
             .and_then(|()| slot.file.sync_all())
             .map_err(not_written)?;
         Ok(slot)
@@ -243,14 +308,24 @@ impl Locked {
     }
 }
 
+fn discard(new: &Path) -> Result<()> {
+    match fs::remove_file(new) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(failed("it cannot be written", &e)),
+        _ => Ok(()),
+    }
+}
+
 pub(super) struct Slot<'a> {
     locked: &'a Locked,
     new: PathBuf,
     file: File,
+    /// Written to its end and synced: from then on it is kept.
+    whole: bool,
 }
 
 impl Slot<'_> {
-    /// Writes, syncs and renames into place: a reader finds the old file or the new one.
+    /// Writes, syncs and renames into place: a reader finds the old file or the new one. Where only
+    /// the rename fails, the new file stays for the next read.
     pub(super) fn commit(mut self, stored: &Stored) -> Result<()> {
         let text = json!({
             "version": 1,
@@ -259,6 +334,8 @@ impl Slot<'_> {
             "server": stored.server,
             "refresh_token": stored.refresh.expose(),
             "access_token": stored.access.expose(),
+            "subject": stored.subject,
+            "serial": stored.serial,
             "issued_at": stored.issued_at,
             "expires_at": stored.expires_at,
         })
@@ -268,20 +345,17 @@ impl Slot<'_> {
             .and_then(|()| file.write_all(text.as_bytes()))
             .and_then(|()| file.set_len(text.len() as u64))
             .and_then(|()| file.sync_all())
-            .and_then(|()| fs::rename(&self.new, &self.locked.path))
             .map_err(|e| failed("it cannot be written", &e))?;
-        #[cfg(unix)]
-        File::open(folder(&self.locked.path))
-            .and_then(|d| d.sync_all())
-            .map_err(|e| failed("its folder cannot be synced", &e))?;
-        Ok(())
+        self.whole = true;
+        self.locked.replace(&self.new)
     }
 }
 
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
-        // Gone already after a rename.
-        let _ = fs::remove_file(&self.new);
+        if !self.whole {
+            let _ = fs::remove_file(&self.new);
+        }
     }
 }
 
@@ -297,6 +371,8 @@ fn parse(raw: &[u8]) -> Option<Stored> {
         server: text("server")?,
         refresh: Secret::new(text("refresh_token")?),
         access: Secret::new(text("access_token")?),
+        subject: text("subject"),
+        serial: v["serial"].as_u64().unwrap_or_default(),
         issued_at: v["issued_at"].as_u64()?,
         expires_at: v["expires_at"].as_u64()?,
     };

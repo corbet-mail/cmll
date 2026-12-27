@@ -24,10 +24,10 @@
 //! pending.wait()?;
 //!
 //! // Every other command, and each question to an MCP server. It never starts a sign-in.
-//! // The server is the one of the configuration: a session for another one is refused.
+//! // Server, issuer and client are those of the configuration: a session for others is refused.
 //! let session = match Session::open(&path, "https://mail.example.org") {
 //!     Err(Error::NotSignedIn) => return Ok(println!("not signed in: run `tool sign-in`")),
-//!     other => other?,
+//!     other => other?.only_for("https://id.example.org", "a-client-id")?,
 //! };
 //! let login = session.login()?;
 //! let client = match Client::connect(&login) {
@@ -75,6 +75,10 @@
 //! - The file is 0600 in a folder 0700 of this user, and is refused otherwise; a link in its place is
 //!   refused. It is replaced by a synced new file renamed over it. A lock file beside it lets one
 //!   program at a time refresh. Systems other than Unix protect it only as they protect the folder.
+//! - To end a session by hand, remove the session file and also its neighbour with `.new` appended,
+//!   which the next read would otherwise take over. [`Session::sign_out`] removes both.
+//! - Some providers end every grant of a client for a person when one refresh token is revoked.
+//!   There a new sign-in over an old one, which revokes the old token, ends itself too.
 //! - A token counts as usable while it holds for a minute more by this machine's clock, and no longer
 //!   once the clock stands before the time it was received.
 
@@ -441,6 +445,20 @@ impl Session {
             ));
         }
         Ok(Session::of(path.to_owned(), stored, transport))
+    }
+
+    /// Refuses a session that was signed in at another issuer or for another client than the program
+    /// is configured for (a trailing `/` of the issuer apart). For a file that several programs share.
+    pub fn only_for(self, issuer: &str, client_id: &str) -> Result<Session> {
+        if self.issuer.trim_end_matches('/') != issuer.trim_end_matches('/')
+            || self.client_id != client_id
+        {
+            return Err(Error::SessionFile(
+                "it is signed in for another issuer or client than this one: sign in again"
+                    .to_owned(),
+            ));
+        }
+        Ok(self)
     }
 
     fn of(path: PathBuf, stored: Stored, transport: Transport) -> Session {

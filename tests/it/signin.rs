@@ -1005,6 +1005,22 @@ fn an_open_session_does_not_follow_the_file_elsewhere() {
         assert!(matches!(e, Error::SessionFile(_)), "{e}");
     }
     let session = Session::open(&dir.file(), "http://127.0.0.1:9/").unwrap();
+    let issuer = stored["issuer"].as_str().unwrap();
+    let client = stored["client_id"].as_str().unwrap();
+    for (issuer, client, fits) in [
+        (issuer.to_owned(), client, true),
+        (format!("{issuer}/"), client, true),
+        (issuer.to_owned(), "another", false),
+        ("http://127.0.0.1:10".to_owned(), client, false),
+    ] {
+        match session.clone().only_for(&issuer, client) {
+            Ok(_) => assert!(fits, "{issuer} {client}"),
+            Err(e) => {
+                assert!(!fits, "{e}");
+                assert!(matches!(e, Error::SessionFile(_)), "{e}");
+            }
+        }
+    }
     for (key, value) in [
         ("server", json!("http://127.0.0.1:10")),
         ("issuer", json!("http://127.0.0.1:10")),

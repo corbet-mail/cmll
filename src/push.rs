@@ -6,7 +6,9 @@
 //!
 //! What a [`Watch`] gives are states, not changes: whoever waits asks for the changes itself. It
 //! never relies on an event having arrived: after every new connection the states are asked for and
-//! compared, so that a change made while nothing listened is found too.
+//! compared, so that a change made while nothing listened is found too. A state counts as known
+//! only once it has been given to the caller: one that was seen when something else then failed
+//! is still given.
 //!
 //! One server of ours (Stalwart, 1.2.4 and 1.4.0) sends no events for what changes in an account
 //! that is shared with us, although RFC 8620 asks it to. So the states of accounts that are not
@@ -70,7 +72,13 @@ pub struct Watch<'c> {
     accounts: Vec<AccountId>,
     types: Vec<String>,
     pace: Pace,
+    /// What the caller was last given.
     known: States,
+    /// What differs from that and has not been given yet.
+    pending: States,
+    /// What went wrong last: waited out, or returned, once nothing is left to give.
+    trouble: Option<Error>,
+    left_out: Vec<(AccountId, String)>,
     stream: Option<Heard>,
     /// When the states were last asked for.
     asked: Instant,
@@ -98,6 +106,9 @@ impl Client {
             types: types.iter().map(|t| (*t).to_owned()).collect(),
             pace,
             known: States::new(),
+            pending: States::new(),
+            trouble: None,
+            left_out: Vec::new(),
             stream: None,
             asked: Instant::now(),
             polling: false,
@@ -110,15 +121,50 @@ impl Client {
 impl Watch<'_> {
     /// Blocks until a state differs from the one given last, and gives those that do; the first
     /// call gives all. Lost connections, timeouts and a server that is out of order are waited
-    /// out, for ever. An error is what waiting cannot repair: a refused login, a refused method
-    /// (an account that is gone).
+    /// out, for ever. An account that refuses a method is not watched any more
+    /// ([`Watch::left_out`]), the others are. An error is what waiting cannot repair: a refused
+    /// login, or no account left.
     pub fn wait(&mut self) -> Result<States> {
         loop {
-            match self.step() {
-                Ok(changed) if !changed.is_empty() => return Ok(changed),
-                Ok(_) => {}
-                Err(e) if passes(&e) => self.pause(&e),
-                Err(e) => return Err(e),
+            if let Some(changed) = self.next(None)? {
+                return Ok(changed);
+            }
+        }
+    }
+
+    /// [`Watch::wait`], giving up after about `limit` with `None`: for a caller that has other
+    /// things to do now and then. The watch goes on where it was.
+    pub fn wait_for(&mut self, limit: Duration) -> Result<Option<States>> {
+        self.next(Instant::now().checked_add(limit))
+    }
+
+    /// The accounts that refused and are not watched any more, each with the server's error type.
+    pub fn left_out(&self) -> &[(AccountId, String)] {
+        &self.left_out
+    }
+
+    fn next(&mut self, until: Option<Instant>) -> Result<Option<States>> {
+        loop {
+            // What was seen is given first, whatever happened after.
+            if !self.pending.is_empty() {
+                let changed = std::mem::take(&mut self.pending);
+                for (account, states) in &changed {
+                    let known = self.known.entry(account.clone()).or_default();
+                    known.extend(states.clone());
+                }
+                return Ok(Some(changed));
+            }
+            if let Some(e) = self.trouble.take() {
+                if !passes(&e) {
+                    return Err(e);
+                }
+                self.pause(&e);
+            }
+            if until.is_some_and(|u| Instant::now() >= u) {
+                return Ok(None);
+            }
+            if let Err(e) = self.step(until) {
+                self.trouble = Some(e);
             }
         }
     }
@@ -138,16 +184,17 @@ impl Watch<'_> {
         std::thread::sleep(asked.map_or(doubled, |a| a.max(doubled)));
     }
 
-    /// One event, or a new connection, or one round of asking.
-    fn step(&mut self) -> Result<States> {
+    /// One event, or a new connection, or one round of asking; not waiting beyond `until`.
+    fn step(&mut self, until: Option<Instant>) -> Result<()> {
+        let left = until.map(|u| u.saturating_duration_since(Instant::now()));
         if let Some(heard) = &self.stream {
             let shared = self.shared();
-            let got = if shared.is_empty() {
-                heard.recv().map_err(|_| RecvTimeoutError::Disconnected)
-            } else {
-                heard.recv_timeout(self.pace.poll.saturating_sub(self.asked.elapsed()))
+            let due =
+                (!shared.is_empty()).then(|| self.pace.poll.saturating_sub(self.asked.elapsed()));
+            let got = match due.into_iter().chain(left).min() {
+                Some(wait) => heard.recv_timeout(wait),
+                None => heard.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
-            let mut changed = States::new();
             match got {
                 Ok(got) => {
                     let (name, data) = got?;
@@ -155,7 +202,7 @@ impl Watch<'_> {
                     // connection and drops it at once must not be asked again without a pause.
                     self.failed = 0;
                     if name == "state" {
-                        changed = self.pushed(&data)?;
+                        self.pushed(&data)?;
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -164,12 +211,16 @@ impl Watch<'_> {
                 }
             }
             if !shared.is_empty() && self.asked.elapsed() >= self.pace.poll {
-                self.ask(&shared, &mut changed)?;
+                self.ask(&shared)?;
             }
-            return Ok(changed);
+            return Ok(());
         }
         if self.polling {
-            std::thread::sleep(self.pace.poll);
+            let due = self.pace.poll.saturating_sub(self.asked.elapsed());
+            std::thread::sleep(left.map_or(due, |left| left.min(due)));
+            if self.asked.elapsed() < self.pace.poll {
+                return Ok(());
+            }
         }
         match self.open()? {
             Opened::Stream(heard) => {
@@ -179,13 +230,12 @@ impl Watch<'_> {
             Opened::None => self.polling = true,
         }
         // Asked after the stream is open: a change between the two is in one of them.
-        let mut changed = States::new();
         let all = self.accounts.clone();
-        self.ask(&all, &mut changed)?;
+        self.ask(&all)?;
         if self.polling {
             self.failed = 0;
         }
-        Ok(changed)
+        Ok(())
     }
 
     fn open(&mut self) -> Result<Opened> {
@@ -255,12 +305,12 @@ impl Watch<'_> {
             .collect()
     }
 
-    /// Asks for the states of these accounts and puts those that differ into `changed`: every
-    /// account and type in one request, split only where the server takes no more calls.
-    fn ask(&mut self, accounts: &[AccountId], changed: &mut States) -> Result<()> {
-        let wanted: Vec<(&AccountId, &String)> = accounts
+    /// Asks for the states of these accounts and notes those that differ: every account and type
+    /// in one request, split only where the server takes no more calls.
+    fn ask(&mut self, accounts: &[AccountId]) -> Result<()> {
+        let wanted: Vec<(AccountId, String)> = accounts
             .iter()
-            .flat_map(|a| self.types.iter().map(move |t| (a, t)))
+            .flat_map(|a| self.types.iter().map(|t| (a.clone(), t.clone())))
             .collect();
         let using: BTreeSet<&str> = self
             .types
@@ -269,6 +319,8 @@ impl Watch<'_> {
             .collect();
         let using: Vec<&str> = using.into_iter().collect();
         let room = self.client.limits().max_calls_in_request.max(1);
+        let mut failed = None;
+        let mut refused = None;
         for (part, pairs) in wanted.chunks(room).enumerate() {
             let calls: Vec<Call> = pairs
                 .iter()
@@ -284,48 +336,75 @@ impl Watch<'_> {
                 let answer = answers
                     .iter()
                     .find(|a| a.id() == call.id)
-                    .ok_or_else(|| Error::Protocol("a call without an answer".into()))?;
-                let state = answer.result()?["state"]
-                    .as_str()
-                    .ok_or_else(|| Error::Protocol("an answer without a state".into()))?;
-                take(&mut self.known, changed, account, kind, state.to_owned());
+                    .ok_or_else(|| Error::Protocol("a call without an answer".into()));
+                match answer.and_then(|a| a.result()) {
+                    Ok(value) => match value["state"].as_str() {
+                        Some(state) => self.take(account, kind, state),
+                        None => {
+                            failed = Some(Error::Protocol("an answer without a state".into()));
+                        }
+                    },
+                    // This account will go on refusing: a shared calendar, say, lists mail and
+                    // answers no mail method. It must not end the watch of the others.
+                    Err(Error::Method(m)) if !passes_method(&m.kind) => {
+                        self.leave_out(account, &m.kind);
+                        refused = Some(Error::Method(m));
+                    }
+                    Err(e) => failed = Some(e),
+                }
             }
+        }
+        if let (true, Some(e)) = (self.accounts.is_empty(), refused) {
+            return Err(e);
+        }
+        if let Some(e) = failed {
+            return Err(e);
         }
         self.asked = Instant::now();
         Ok(())
     }
 
+    fn leave_out(&mut self, account: &AccountId, why: &str) {
+        if let Some(at) = self.accounts.iter().position(|a| a == account) {
+            self.accounts.remove(at);
+            self.pending.remove(account);
+            self.left_out.push((account.clone(), why.to_owned()));
+        }
+    }
+
     /// A `StateChange` object (RFC 8620 section 7.1); what is not watched is left out.
-    fn pushed(&mut self, data: &str) -> Result<States> {
+    fn pushed(&mut self, data: &str) -> Result<()> {
         let value: Value = serde_json::from_str(data)
             .map_err(|_| Error::Protocol("an event that is not JSON".into()))?;
-        let mut changed = States::new();
-        for account in &self.accounts {
-            for kind in &self.types {
-                if let Some(state) = value["changed"][account.as_str()][kind].as_str() {
-                    take(
-                        &mut self.known,
-                        &mut changed,
-                        account,
-                        kind,
-                        state.to_owned(),
-                    );
-                }
+        for (account, kind) in self.watched() {
+            if let Some(state) = value["changed"][account.as_str()][&kind].as_str() {
+                self.take(&account, &kind, state);
             }
         }
-        Ok(changed)
+        Ok(())
+    }
+
+    fn watched(&self) -> Vec<(AccountId, String)> {
+        self.accounts
+            .iter()
+            .flat_map(|a| self.types.iter().map(|t| (a.clone(), t.clone())))
+            .collect()
+    }
+
+    /// Notes a state that differs from what was given or noted last.
+    fn take(&mut self, account: &AccountId, kind: &str, state: &str) {
+        let last = [&self.pending, &self.known]
+            .iter()
+            .find_map(|states| states.get(account)?.get(kind));
+        if last.is_none_or(|last| last != state) {
+            let of_account = self.pending.entry(account.clone()).or_default();
+            of_account.insert(kind.to_owned(), state.to_owned());
+        }
     }
 }
 
-fn take(known: &mut States, changed: &mut States, account: &AccountId, kind: &str, state: String) {
-    let of_account = known.entry(account.clone()).or_default();
-    if of_account.get(kind) != Some(&state) {
-        of_account.insert(kind.to_owned(), state.clone());
-        changed
-            .entry(account.clone())
-            .or_default()
-            .insert(kind.to_owned(), state);
-    }
+fn passes_method(kind: &str) -> bool {
+    matches!(kind, "serverFail" | "serverUnavailable")
 }
 
 /// Whether the same request may succeed later.
@@ -336,7 +415,7 @@ fn passes(e: &Error) -> bool {
         | Error::Status { .. }
         | Error::Protocol(_)
         | Error::TooLarge { .. } => true,
-        Error::Method(m) => matches!(m.kind.as_str(), "serverFail" | "serverUnavailable"),
+        Error::Method(m) => passes_method(&m.kind),
         _ => false,
     }
 }

@@ -349,6 +349,185 @@ fn a_question_is_on_time_also_while_events_keep_coming() {
     assert!((3..=8).contains(&count), "{count}");
 }
 
+/// A server with an event source and the accounts `a1` to `a3`; `answer` says what an account's
+/// state is at the nth request (from 0), `Err` with the error type it refuses with. Its events are
+/// `parts`, once; `hold` keeps each connection open that long after them.
+fn scripted(
+    parts: Vec<(Duration, String)>,
+    hold: Duration,
+    answer: impl Fn(usize, &str) -> Result<&'static str, &'static str>
+    + std::marker::Send
+    + Sync
+    + 'static,
+) -> Fake {
+    let (mut requests, mut connections) = (0, 0);
+    Fake::new(move |request: &Request, base| {
+        if request.path == "/.well-known/jmap" {
+            let mut s = session(base, json!({}));
+            s["accounts"]["a3"] = s["accounts"]["a2"].clone();
+            s["eventSourceUrl"] = json!(format!("{base}/events"));
+            reply(s)
+        } else if request.path.starts_with("/events") {
+            connections += 1;
+            Reply::Events {
+                parts: if connections == 1 {
+                    parts.clone()
+                } else {
+                    Vec::new()
+                },
+                hold,
+            }
+        } else {
+            let n = requests;
+            requests += 1;
+            methods(request, |name, args| {
+                match answer(n, args["accountId"].as_str().unwrap()) {
+                    Ok(state) => (
+                        name.to_owned(),
+                        json!({"state": state, "list": [], "notFound": []}),
+                    ),
+                    Err(kind) => ("error".into(), json!({"type": kind})),
+                }
+            })
+        }
+    })
+}
+
+/// What the next wait gives, as account and state; nothing must take 20 s.
+fn given(watch: &mut cmll::Watch<'_>) -> Vec<(String, String)> {
+    let states = watch
+        .wait_for(Duration::from_secs(20))
+        .unwrap()
+        .expect("the watch gives nothing");
+    states
+        .iter()
+        .map(|(a, types)| (a.as_str().to_owned(), types["Email"].clone()))
+        .collect()
+}
+
+fn pairs(all: &[(&str, &str)]) -> Vec<(String, String)> {
+    all.iter()
+        .map(|(a, s)| ((*a).to_owned(), (*s).to_owned()))
+        .collect()
+}
+
+#[test]
+fn an_account_that_refuses_ends_only_its_own_watching() {
+    // `a2` refuses from the start (as a shared calendar does), `a3` from the second question on.
+    let fake = scripted(
+        vec![(Duration::from_millis(300), state_event("a1", "s2"))],
+        LONG,
+        |n, account| match account {
+            "a1" => Ok("s1"),
+            "a2" => Err("accountNotSupportedByMethod"),
+            _ if n == 0 => Ok("u1"),
+            _ => Err("accountNotFound"),
+        },
+    );
+    let client = fake.client();
+    let all = ["a1", "a2", "a3"].map(AccountId::new);
+    let pace = Pace {
+        poll: Duration::from_millis(100),
+        ..fast()
+    };
+    let mut watch = client.watch(&all, &["Email"], pace);
+    assert_eq!(given(&mut watch), pairs(&[("a1", "s1"), ("a3", "u1")]));
+    assert_eq!(
+        watch.left_out(),
+        [(AccountId::new("a2"), "accountNotSupportedByMethod".into())]
+    );
+    assert_eq!(given(&mut watch), pairs(&[("a1", "s2")]));
+    assert_eq!(watch.left_out().len(), 2);
+    assert_eq!(watch.left_out()[1].0, AccountId::new("a3"));
+    // Neither is asked about again.
+    let asked_after = fake.requests().len();
+    assert!(
+        watch
+            .wait_for(Duration::from_millis(500))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fake.requests().len(), asked_after);
+}
+
+#[test]
+fn a_change_seen_before_a_failure_is_still_given() {
+    // After the connection was lost, the question finds `a1` changed and `a2` out of order, and
+    // from then on nothing is answered any more.
+    let fake = scripted(Vec::new(), NO_TIME, |n, account| match (account, n) {
+        ("a1", 0) => Ok("s1"),
+        ("a1", 1) => Ok("s2"),
+        (_, 0) => Ok("t1"),
+        _ => Err("serverUnavailable"),
+    });
+    let client = fake.client();
+    let both = ["a1", "a2"].map(AccountId::new);
+    let pace = Pace {
+        poll: LONG,
+        ..fast()
+    };
+    let mut watch = client.watch(&both, &["Email"], pace);
+    assert_eq!(given(&mut watch), pairs(&[("a1", "s1"), ("a2", "t1")]));
+    assert_eq!(given(&mut watch), pairs(&[("a1", "s2")]));
+    // Out of order is not a refusal.
+    assert!(watch.left_out().is_empty());
+
+    // A pushed change, and the question that is due right after it fails.
+    let fake = scripted(
+        vec![(Duration::from_millis(100), state_event("a1", "s2"))],
+        LONG,
+        |n, account| match (account, n) {
+            ("a1", _) => Ok("s1"),
+            (_, 0) => Ok("t1"),
+            _ => Err("serverUnavailable"),
+        },
+    );
+    let client = fake.client();
+    let pace = Pace {
+        poll: Duration::from_millis(600),
+        ..fast()
+    };
+    let mut watch = client.watch(&both, &["Email"], pace);
+    assert_eq!(given(&mut watch), pairs(&[("a1", "s1"), ("a2", "t1")]));
+    let mut seen = Vec::new();
+    let end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < end {
+        if let Some(states) = watch.wait_for(Duration::from_millis(500)).unwrap() {
+            seen.extend(states.keys().map(|a| a.as_str().to_owned()));
+            if states.contains_key(&AccountId::new("a1")) {
+                break;
+            }
+        }
+    }
+    assert_eq!(seen, ["a1"]);
+}
+
+#[test]
+fn a_wait_with_a_limit_ends_and_the_watch_goes_on() {
+    let now = Arc::new(Mutex::new("s1".to_owned()));
+    let fake = server(
+        now,
+        Box::new(|_| Reply::Events {
+            parts: vec![(Duration::from_millis(900), state_event("a1", "s2"))],
+            hold: LONG,
+        }),
+    );
+    let client = fake.client();
+    let mut watch = client.watch(&[account()], &["Email"], fast());
+    assert_eq!(given(&mut watch), pairs(&[("a1", "s1")]));
+    let started = Instant::now();
+    assert!(
+        watch
+            .wait_for(Duration::from_millis(200))
+            .unwrap()
+            .is_none()
+    );
+    let waited = started.elapsed();
+    assert!((200..800).contains(&waited.as_millis()), "{waited:?}");
+    assert_eq!(given(&mut watch), pairs(&[("a1", "s2")]));
+    assert_eq!(connections(&fake), 1);
+}
+
 #[test]
 fn a_request_holds_no_more_calls_than_the_server_takes() {
     let fake = sharing(Arc::new(Mutex::new("t1".to_owned())), Vec::new(), 4);

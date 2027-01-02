@@ -54,7 +54,7 @@ loop {
 }
 ```
 
-Nothing is missed that an event would have said: after every new connection the states are asked for and compared. A connection with no byte for two ping intervals is given up; lost connections are made again with growing pauses; a server without an event source is asked every few minutes, and so are accounts shared with us while listening, as not every server sends events for them (Stalwart 1.2.4 and 1.4.0 do not). An error is only what waiting cannot repair (a refused login, an account that is gone): then make a new client and a new watch.
+Nothing is missed that an event would have said: after every new connection the states are asked for and compared. A connection with no byte for two ping intervals is given up; lost connections are made again with growing pauses; a server without an event source is asked every few minutes, and so are accounts shared with us while listening, as not every server sends events for them (Stalwart 1.2.4 and 1.4.0 do not). A change once seen is given, also when the next question fails. An account that refuses (one that lists mail but answers no mail method, such as a shared calendar, or one that is gone) is not watched any more and is named in `Watch::left_out`; the others are. An error is only what waiting cannot repair (a refused login, no account left): then make a new client and a new watch. `Watch::wait_for` is `wait` giving up after about a given time, for a caller that has other things to do now and then.
 
 | `Pace` | Meaning | Default |
 |---|---|---|

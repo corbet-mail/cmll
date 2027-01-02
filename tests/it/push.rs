@@ -229,6 +229,67 @@ fn pauses_grow_while_the_connection_is_lost_and_stay_below_the_longest() {
 }
 
 #[test]
+fn what_is_shared_with_us_is_also_asked_for_while_listening() {
+    // The account `a2` of this server is not our own; its state changes, and no event says so.
+    for (poll, heard) in [(Duration::from_millis(100), true), (LONG, false)] {
+        let shared = Arc::new(Mutex::new("t1".to_owned()));
+        let state = shared.clone();
+        let fake = Fake::new(move |request: &Request, base| {
+            if request.path == "/.well-known/jmap" {
+                let mut s = session(base, json!({}));
+                s["eventSourceUrl"] = json!(format!("{base}/events"));
+                reply(s)
+            } else if request.path.starts_with("/events") {
+                let ping = (
+                    Duration::from_millis(100),
+                    "event: ping\ndata: {}\n\n".to_owned(),
+                );
+                Reply::Events {
+                    parts: vec![ping; 30],
+                    hold: LONG,
+                }
+            } else {
+                let theirs = request.json()["methodCalls"][0][1]["accountId"] == "a2";
+                let state = match theirs {
+                    true => state.lock().unwrap().clone(),
+                    false => "s1".to_owned(),
+                };
+                methods(request, |name, _| {
+                    (
+                        name.to_owned(),
+                        json!({"state": state, "list": [], "notFound": []}),
+                    )
+                })
+            }
+        });
+        let client = fake.client();
+        let (send, states) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let both = [AccountId::new("a1"), AccountId::new("a2")];
+            let pace = Pace { poll, ..fast() };
+            let mut watch = client.watch(&both, &["Email"], pace);
+            while send.send(watch.wait()).is_ok() {}
+        });
+        assert_eq!(answer(&states).unwrap().len(), 2);
+        *shared.lock().unwrap() = "t2".into();
+        let next = states.recv_timeout(Duration::from_millis(1500));
+        assert_eq!(next.is_ok(), heard, "{poll:?}");
+        if let Ok(next) = next {
+            let next = next.unwrap();
+            assert_eq!(next.len(), 1, "{next:?}");
+            assert_eq!(next[&AccountId::new("a2")]["Email"], "t2");
+        }
+        // Our own is asked for once, when the stream opens.
+        let mine = fake
+            .requests()
+            .iter()
+            .filter(|r| r.path == "/api/" && r.json()["methodCalls"][0][1]["accountId"] == "a1")
+            .count();
+        assert_eq!(mine, 1, "{poll:?}");
+    }
+}
+
+#[test]
 fn without_an_event_source_it_asks_now_and_then() {
     for (named, answer) in [(false, 404), (true, 404), (true, 502)] {
         let now = Arc::new(Mutex::new("s1".to_owned()));

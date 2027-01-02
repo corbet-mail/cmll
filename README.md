@@ -54,12 +54,12 @@ loop {
 }
 ```
 
-Nothing is missed that an event would have said: after every new connection the states are asked for and compared. A connection with no byte for two ping intervals is given up; lost connections are made again with growing pauses; a server without an event source is asked every few minutes. An error is only what waiting cannot repair (a refused login, an account that is gone): then make a new client and a new watch.
+Nothing is missed that an event would have said: after every new connection the states are asked for and compared. A connection with no byte for two ping intervals is given up; lost connections are made again with growing pauses; a server without an event source is asked every few minutes, and so are accounts shared with us while listening, as not every server sends events for them (Stalwart 1.2.4 and 1.4.0 do not). An error is only what waiting cannot repair (a refused login, an account that is gone): then make a new client and a new watch.
 
 | `Pace` | Meaning | Default |
 |---|---|---|
 | `ping` | the ping asked for, in whole seconds; a server may raise a small value (Stalwart to 30 s) | 60 s |
-| `poll` | how often to ask where there is no event source | 5 min |
+| `poll` | how often to ask where nothing is pushed (no event source; accounts shared with us, which takes up to `ping` longer) | 5 min |
 | `pause`, `longest_pause` | after a lost connection, doubled up to the longest | 1 s, 60 s |
 
 ## Signing in at an identity provider

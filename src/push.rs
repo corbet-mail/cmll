@@ -7,13 +7,18 @@
 //! What a [`Watch`] gives are states, not changes: whoever waits asks for the changes itself. It
 //! never relies on an event having arrived: after every new connection the states are asked for and
 //! compared, so that a change made while nothing listened is found too.
+//!
+//! One server of ours (Stalwart, 1.2.4 and 1.4.0) sends no events for what changes in an account
+//! that is shared with us, although RFC 8620 asks it to. So the states of accounts that are not
+//! our own are also asked for now and then while the stream is open; without that, a mail read in a
+//! shared mailbox would look unread until the next lost connection.
 
 use crate::client::{AccountId, Client, read_failure, retry_after, transport};
 use crate::error::{Error, Result};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read as _};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use ureq::BodyReader;
 use ureq::http::header;
 
@@ -32,7 +37,9 @@ pub struct Pace {
     /// to 30 s). Twice this long without a byte and the connection is given up: a connection that
     /// died while the machine slept says nothing, not even that it is dead.
     pub ping: Duration,
-    /// How often changes are asked for when the server gives no event stream.
+    /// How often changes are asked for where the server does not push them: all of them when it
+    /// gives no event stream, and those of accounts shared with us also when it does. Then the
+    /// question goes out with the next event or ping, so it takes up to `ping` longer.
     pub poll: Duration,
     /// The pause after a lost connection, doubled each time up to `longest_pause`.
     pub pause: Duration,
@@ -60,6 +67,8 @@ pub struct Watch<'c> {
     pace: Pace,
     known: States,
     stream: Option<Stream>,
+    /// When the states were last asked for.
+    asked: Instant,
     /// The server gave no stream the last time.
     polling: bool,
     failed: u32,
@@ -85,6 +94,7 @@ impl Client {
             pace,
             known: States::new(),
             stream: None,
+            asked: Instant::now(),
             polling: false,
             failed: 0,
             asked_to_wait: None,
@@ -130,10 +140,15 @@ impl Watch<'_> {
             // Only an event proves that the stream works: a server that takes the connection and
             // drops it at once must not be asked again without a pause.
             self.failed = 0;
-            if name != "state" {
-                return Ok(States::new());
+            let mut changed = match name.as_str() {
+                "state" => self.pushed(&data)?,
+                _ => States::new(),
+            };
+            if self.asked.elapsed() >= self.pace.poll {
+                let shared = self.shared();
+                self.ask(&shared, &mut changed)?;
             }
-            return self.pushed(&data);
+            return Ok(changed);
         }
         if self.polling {
             std::thread::sleep(self.pace.poll);
@@ -146,7 +161,9 @@ impl Watch<'_> {
             Opened::None => self.polling = true,
         }
         // Asked after the stream is open: a change between the two is in one of them.
-        let changed = self.ask()?;
+        let mut changed = States::new();
+        let all = self.accounts.clone();
+        self.ask(&all, &mut changed)?;
         if self.polling {
             self.failed = 0;
         }
@@ -207,16 +224,29 @@ impl Watch<'_> {
         }
     }
 
-    /// Asks for every state and keeps those that differ.
-    fn ask(&mut self) -> Result<States> {
-        let mut changed = States::new();
-        for account in &self.accounts {
+    /// The watched accounts that are not our own.
+    fn shared(&self) -> Vec<AccountId> {
+        let theirs = |id: &AccountId| {
+            let listed = self.client.accounts();
+            listed.iter().any(|a| a.id == *id && !a.is_personal)
+        };
+        self.accounts
+            .iter()
+            .filter(|id| theirs(id))
+            .cloned()
+            .collect()
+    }
+
+    /// Asks for the states of these accounts and puts those that differ into `changed`.
+    fn ask(&mut self, accounts: &[AccountId], changed: &mut States) -> Result<()> {
+        for account in accounts {
             for kind in &self.types {
                 let state = self.client.get(account, kind, &[], &[])?.state;
-                take(&mut self.known, &mut changed, account, kind, state);
+                take(&mut self.known, changed, account, kind, state);
             }
         }
-        Ok(changed)
+        self.asked = Instant::now();
+        Ok(())
     }
 
     /// A `StateChange` object (RFC 8620 section 7.1); what is not watched is left out.

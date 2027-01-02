@@ -45,6 +45,11 @@ pub enum Reply {
     Stall(Duration),
     /// An answer that never ends.
     Endless,
+    /// An event stream: each text after its pause, then open and silent for `hold`.
+    Events {
+        parts: Vec<(Duration, String)>,
+        hold: Duration,
+    },
 }
 
 pub fn status(status: u16) -> Reply {
@@ -147,6 +152,17 @@ impl Fake {
                             let _ =
                                 stream.write_all(b"HTTP/1.1 200 X\r\nConnection: close\r\n\r\n");
                             while stream.write_all(&[b' '; 8192]).is_ok() {}
+                        }
+                        Reply::Events { parts, hold } => {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 X\r\nConnection: close\r\n\
+                                  Content-Type: text/event-stream\r\n\r\n",
+                            );
+                            for (pause, text) in parts {
+                                std::thread::sleep(pause);
+                                let _ = stream.write_all(text.as_bytes());
+                            }
+                            std::thread::sleep(hold);
                         }
                         Reply::Answer {
                             status,

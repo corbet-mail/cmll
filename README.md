@@ -25,6 +25,7 @@ let got = client.get(&account, "Email", &ids, &["id", "size"])?;
 | `changes` | everything since a state, all pages merged |
 | `set` | create, update, destroy, with `ifInState`; refused objects with their reason |
 | `download`, `upload` | blobs, with a size limit |
+| `watch` | waits until something changes, see [Push](#push) |
 | `mail::folders` | the folder tree with paths and roles |
 | `mail::digests` | SHA-256 of blobs, computed by the server (RFC 9404) |
 | `mail::import` | emails from uploaded blobs, split as the limits require |
@@ -38,6 +39,28 @@ A `Login` is basic (`Login::basic`, also the master form `admin%user`) or a bear
 | `timeout` | time for one request, its answer included | 300 s |
 | `max_answer` | largest answer to a method call | 64 MiB |
 | `retry` | repeats of a read, and the first wait | 3, 1 s doubled each time |
+
+## Push
+
+`Client::watch(accounts, types, pace)` listens to the server's event source (RFC 8620 section 7.3) and `Watch::wait` blocks until a state differs from the one it gave last; the first call gives all.
+
+```rust
+use cmll::{Client, Pace};
+
+let account = client.account("user@example.org")?;
+let mut watch = client.watch(&[account], &["Email"], Pace::default());
+loop {
+    let states = watch.wait()?; // account -> type -> state; then ask for the changes
+}
+```
+
+Nothing is missed that an event would have said: after every new connection the states are asked for and compared. A connection with no byte for two ping intervals is given up; lost connections are made again with growing pauses; a server without an event source is asked every few minutes. An error is only what waiting cannot repair (a refused login, an account that is gone): then make a new client and a new watch.
+
+| `Pace` | Meaning | Default |
+|---|---|---|
+| `ping` | the ping asked for, in whole seconds; a server may raise a small value (Stalwart to 30 s) | 60 s |
+| `poll` | how often to ask where there is no event source | 5 min |
+| `pause`, `longest_pause` | after a lost connection, doubled up to the longest | 1 s, 60 s |
 
 ## Signing in at an identity provider
 
@@ -55,7 +78,7 @@ A `Login` is basic (`Login::basic`, also the master form `admin%user`) or a bear
 
 ## Limits of what it does
 
-- No push (event source, WebSocket) and no asynchronous interface.
+- No push over WebSocket or to a web hook, and no asynchronous interface.
 - `maxConcurrentRequests` is not enforced: a program that shares a `Client` between threads keeps within it itself.
 - The session is read once; accounts added later need a new `Client`.
 - Stalwart's `x:` registry objects have no state: `Got::state` is empty for them, as for `Blob`.

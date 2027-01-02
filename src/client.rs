@@ -166,13 +166,15 @@ pub(crate) fn only_reads(method: &str) -> bool {
 
 /// A blocking JMAP client with one login.
 pub struct Client {
-    agent: ureq::Agent,
-    authorization: String,
+    pub(crate) agent: ureq::Agent,
+    pub(crate) authorization: String,
     origin: Origin,
     keep_origin: bool,
     api_url: String,
     pub(crate) download_url: String,
     pub(crate) upload_url: String,
+    /// The template of the event stream; empty where the server names none the login may go to.
+    pub(crate) event_url: String,
     accounts: Vec<Account>,
     capabilities: Vec<String>,
     limits: Limits,
@@ -216,7 +218,7 @@ pub(crate) fn transport(e: ureq::Error) -> Failure {
     }
 }
 
-fn read_failure(e: std::io::Error) -> Failure {
+pub(crate) fn read_failure(e: std::io::Error) -> Failure {
     match ureq::Error::from(e) {
         ureq::Error::Timeout(_) => Failure::Fatal(Error::Timeout),
         other => transport(other),
@@ -360,6 +362,7 @@ impl Client {
             api_url: String::new(),
             download_url: String::new(),
             upload_url: String::new(),
+            event_url: String::new(),
             accounts: Vec::new(),
             capabilities: Vec::new(),
             limits: Limits {
@@ -392,6 +395,8 @@ impl Client {
         self.api_url = named("apiUrl")?;
         self.download_url = named("downloadUrl")?;
         self.upload_url = named("uploadUrl")?;
+        // Without it a watch asks instead of listening, so it is never a reason to fail.
+        self.event_url = named("eventSourceUrl").unwrap_or_default();
         let capabilities = session["capabilities"]
             .as_object()
             .ok_or_else(|| Error::Protocol("the session lists no capabilities".into()))?;

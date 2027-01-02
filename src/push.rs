@@ -1,0 +1,345 @@
+// SPDX-FileCopyrightText: 2027 Julian Y. Richard Corbet
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
+
+//! Push (RFC 8620 section 7.3): the server says when something changed, over an answer that stays
+//! open (server-sent events).
+//!
+//! What a [`Watch`] gives are states, not changes: whoever waits asks for the changes itself. It
+//! never relies on an event having arrived: after every new connection the states are asked for and
+//! compared, so that a change made while nothing listened is found too.
+
+use crate::client::{AccountId, Client, read_failure, retry_after, transport};
+use crate::error::{Error, Result};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read as _};
+use std::time::Duration;
+use ureq::BodyReader;
+use ureq::http::header;
+
+/// Account, type name (such as `Email`), state.
+pub type States = BTreeMap<AccountId, BTreeMap<String, String>>;
+
+/// The longest a connection or an answer's head is waited for.
+const OPENING: Duration = Duration::from_secs(30);
+/// A longer line or event is not one a server of ours sends.
+const LONGEST_EVENT: u64 = 1024 * 1024;
+
+/// How long a [`Watch`] waits for what.
+#[derive(Debug, Clone, Copy)]
+pub struct Pace {
+    /// A ping is asked for this often (whole seconds; a server may raise a small value, Stalwart
+    /// to 30 s). Twice this long without a byte and the connection is given up: a connection that
+    /// died while the machine slept says nothing, not even that it is dead.
+    pub ping: Duration,
+    /// How often changes are asked for when the server gives no event stream.
+    pub poll: Duration,
+    /// The pause after a lost connection, doubled each time up to `longest_pause`.
+    pub pause: Duration,
+    pub longest_pause: Duration,
+}
+
+impl Default for Pace {
+    fn default() -> Pace {
+        Pace {
+            ping: Duration::from_secs(60),
+            poll: Duration::from_secs(300),
+            pause: Duration::from_secs(1),
+            longest_pause: Duration::from_secs(60),
+        }
+    }
+}
+
+type Stream = BufReader<BodyReader<'static>>;
+
+/// Waits for changes of some types of objects in some accounts. Made by [`Client::watch`].
+pub struct Watch<'c> {
+    client: &'c Client,
+    accounts: Vec<AccountId>,
+    types: Vec<String>,
+    pace: Pace,
+    known: States,
+    stream: Option<Stream>,
+    /// The server gave no stream the last time.
+    polling: bool,
+    failed: u32,
+    /// The wait a server asked for before the next try.
+    asked_to_wait: Option<Duration>,
+}
+
+enum Opened {
+    Stream(Box<Stream>),
+    /// The server answers, but not with a stream.
+    None,
+}
+
+impl Client {
+    /// `types` are JMAP type names (`Email`, `Mailbox`). Nothing is sent before [`Watch::wait`].
+    /// The watch goes on with this client's token: make a new client and watch after
+    /// [`Error::Unauthorized`].
+    pub fn watch(&self, accounts: &[AccountId], types: &[&str], pace: Pace) -> Watch<'_> {
+        Watch {
+            client: self,
+            accounts: accounts.to_vec(),
+            types: types.iter().map(|t| (*t).to_owned()).collect(),
+            pace,
+            known: States::new(),
+            stream: None,
+            polling: false,
+            failed: 0,
+            asked_to_wait: None,
+        }
+    }
+}
+
+impl Watch<'_> {
+    /// Blocks until a state differs from the one given last, and gives those that do; the first
+    /// call gives all. Lost connections, timeouts and a server that is out of order are waited
+    /// out, for ever. An error is what waiting cannot repair: a refused login, a refused method
+    /// (an account that is gone).
+    pub fn wait(&mut self) -> Result<States> {
+        loop {
+            match self.step() {
+                Ok(changed) if !changed.is_empty() => return Ok(changed),
+                Ok(_) => {}
+                Err(e) if passes(&e) => self.pause(&e),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn pause(&mut self, e: &Error) {
+        self.stream = None;
+        let doubled = self
+            .pace
+            .pause
+            .saturating_mul(2u32.saturating_pow(self.failed))
+            .min(self.pace.longest_pause);
+        let asked = self.asked_to_wait.take().or(match e {
+            Error::Status { retry_after, .. } => *retry_after,
+            _ => None,
+        });
+        self.failed = self.failed.saturating_add(1);
+        std::thread::sleep(asked.map_or(doubled, |a| a.max(doubled)));
+    }
+
+    /// One event, or a new connection, or one round of asking.
+    fn step(&mut self) -> Result<States> {
+        if let Some(stream) = &mut self.stream {
+            let (name, data) = event(stream)?;
+            // Only an event proves that the stream works: a server that takes the connection and
+            // drops it at once must not be asked again without a pause.
+            self.failed = 0;
+            if name != "state" {
+                return Ok(States::new());
+            }
+            return self.pushed(&data);
+        }
+        if self.polling {
+            std::thread::sleep(self.pace.poll);
+        }
+        match self.open()? {
+            Opened::Stream(stream) => {
+                self.polling = false;
+                self.stream = Some(*stream);
+            }
+            Opened::None => self.polling = true,
+        }
+        // Asked after the stream is open: a change between the two is in one of them.
+        let changed = self.ask()?;
+        if self.polling {
+            self.failed = 0;
+        }
+        Ok(changed)
+    }
+
+    fn open(&mut self) -> Result<Opened> {
+        if self.client.event_url.is_empty() {
+            return Ok(Opened::None);
+        }
+        let ping = self.pace.ping.as_secs().max(1);
+        let url = self
+            .client
+            .event_url
+            .replace("{types}", &self.types.join(","))
+            .replace("{closeafter}", "no")
+            .replace("{ping}", &ping.to_string());
+        let response = self
+            .client
+            .agent
+            .get(&url)
+            .header(header::AUTHORIZATION, &self.client.authorization)
+            .header(header::ACCEPT, "text/event-stream")
+            .config()
+            // The client's limit is for a whole answer; this one has no end.
+            .timeout_global(None)
+            .timeout_connect(Some(OPENING))
+            .timeout_send_request(Some(OPENING))
+            .timeout_recv_response(Some(OPENING))
+            .timeout_per_read(Some(Duration::from_secs(ping.saturating_mul(2))))
+            .build()
+            .call()
+            .map_err(|e| Error::from(transport(e)))?;
+        let status = response.status().as_u16();
+        match status {
+            200 => {
+                let stream = response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.starts_with("text/event-stream"));
+                if !stream {
+                    return Ok(Opened::None);
+                }
+                let reader = response.into_body().into_reader();
+                Ok(Opened::Stream(Box::new(BufReader::new(reader))))
+            }
+            401 | 403 => Err(Error::Unauthorized { status }),
+            429 | 503 => {
+                self.asked_to_wait = retry_after(response.headers());
+                Err(Error::Status {
+                    status,
+                    problem: None,
+                    retry_after: self.asked_to_wait,
+                })
+            }
+            _ => Ok(Opened::None),
+        }
+    }
+
+    /// Asks for every state and keeps those that differ.
+    fn ask(&mut self) -> Result<States> {
+        let mut changed = States::new();
+        for account in &self.accounts {
+            for kind in &self.types {
+                let state = self.client.get(account, kind, &[], &[])?.state;
+                take(&mut self.known, &mut changed, account, kind, state);
+            }
+        }
+        Ok(changed)
+    }
+
+    /// A `StateChange` object (RFC 8620 section 7.1); what is not watched is left out.
+    fn pushed(&mut self, data: &str) -> Result<States> {
+        let value: Value = serde_json::from_str(data)
+            .map_err(|_| Error::Protocol("an event that is not JSON".into()))?;
+        let mut changed = States::new();
+        for account in &self.accounts {
+            for kind in &self.types {
+                if let Some(state) = value["changed"][account.as_str()][kind].as_str() {
+                    take(
+                        &mut self.known,
+                        &mut changed,
+                        account,
+                        kind,
+                        state.to_owned(),
+                    );
+                }
+            }
+        }
+        Ok(changed)
+    }
+}
+
+fn take(known: &mut States, changed: &mut States, account: &AccountId, kind: &str, state: String) {
+    let of_account = known.entry(account.clone()).or_default();
+    if of_account.get(kind) != Some(&state) {
+        of_account.insert(kind.to_owned(), state.clone());
+        changed
+            .entry(account.clone())
+            .or_default()
+            .insert(kind.to_owned(), state);
+    }
+}
+
+/// Whether the same request may succeed later.
+fn passes(e: &Error) -> bool {
+    match e {
+        Error::Transport(_)
+        | Error::Timeout
+        | Error::Status { .. }
+        | Error::Protocol(_)
+        | Error::TooLarge { .. } => true,
+        Error::Method(m) => matches!(m.kind.as_str(), "serverFail" | "serverUnavailable"),
+        _ => false,
+    }
+}
+
+/// The next event: its name and data (the format of the HTML standard, "server-sent events").
+/// Lines end in LF or CR LF. Comments and other fields are passed over.
+fn event(from: &mut impl BufRead) -> Result<(String, String)> {
+    let (mut name, mut data) = (String::new(), String::new());
+    let mut line = Vec::new();
+    let mut size = 0;
+    loop {
+        line.clear();
+        let read = from
+            .take(LONGEST_EVENT - size + 1)
+            .read_until(b'\n', &mut line)
+            .map_err(|e| Error::from(read_failure(e)))?;
+        size += read as u64;
+        if size > LONGEST_EVENT {
+            return Err(Error::TooLarge {
+                limit: LONGEST_EVENT,
+            });
+        }
+        if line.pop() != Some(b'\n') {
+            return Err(Error::Transport("the event stream ended".into()));
+        }
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        if line.is_empty() {
+            if !name.is_empty() || !data.is_empty() {
+                return Ok((name, data));
+            }
+            continue;
+        }
+        let text = String::from_utf8_lossy(&line);
+        let (field, value) = text.split_once(':').unwrap_or((&text, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match field {
+            "event" => value.clone_into(&mut name),
+            "data" => {
+                if !data.is_empty() {
+                    data.push('\n');
+                }
+                data.push_str(value);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn events(text: &str) -> Vec<(String, String)> {
+        let mut from = text.as_bytes();
+        std::iter::from_fn(|| event(&mut from).ok()).collect()
+    }
+
+    #[test]
+    fn the_format_of_the_events() {
+        let text = ": a comment\r\n\r\nevent: state\r\ndata: {\"a\":\ndata:1}\nid: 7\n\n\
+                    \nevent:ping\ndata: {}\n\nevent: cut\ndata: off\n";
+        assert_eq!(
+            events(text),
+            [
+                ("state".to_owned(), "{\"a\":\n1}".to_owned()),
+                ("ping".to_owned(), "{}".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_event_without_end_is_not_collected_for_ever() {
+        let one_line = vec![b'x'; 2 * LONGEST_EVENT as usize];
+        let many_lines = "data: y\n".repeat(LONGEST_EVENT as usize / 4);
+        for text in [one_line, many_lines.into_bytes()] {
+            let e = event(&mut text.as_slice()).unwrap_err();
+            assert!(matches!(e, Error::TooLarge { .. }), "{e}");
+        }
+    }
+}

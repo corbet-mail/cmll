@@ -3,6 +3,7 @@
 
 mod fake;
 mod protocol;
+mod push;
 mod real;
 // The session file's protection is that of Unix, and so are these tests.
 #[cfg(unix)]

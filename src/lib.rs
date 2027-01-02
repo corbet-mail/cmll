@@ -22,12 +22,14 @@ mod login;
 pub mod mail;
 mod objects;
 mod origin;
+mod push;
 pub mod signin;
 
 pub use client::{Account, AccountId, Call, Client, Limits, Response};
 pub use error::{Error, MethodError, Result};
 pub use login::{Login, Secret};
 pub use objects::{Changes, Got, Refusal, Set, SetAnswer};
+pub use push::{Pace, States, Watch};
 
 pub use serde_json::Value;
 

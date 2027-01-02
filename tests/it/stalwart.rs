@@ -88,6 +88,24 @@ fn listening(mut spawn: impl FnMut() -> Child, port: u16, log: &Path) -> Child {
     );
 }
 
+fn spawn(tools: &Tools, config: &Path, log: &Path, extra: &[(&str, String)]) -> Child {
+    let out = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .expect("server log");
+    let mut cmd = Command::new(&tools.stalwart);
+    cmd.arg(format!("--config={}", config.display()))
+        .env("STALWART_RECOVERY_ADMIN", format!("admin:{ADMIN_PASSWORD}"))
+        .stdin(Stdio::null())
+        .stdout(out.try_clone().expect("log handle"))
+        .stderr(out);
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
+    cmd.spawn().expect("start the throwaway server")
+}
+
 impl Server {
     /// Starts a server with the accounts `one` and `two` on `example.test`; `jmap` is put into its
     /// JMAP settings (the limits).
@@ -103,30 +121,12 @@ impl Server {
             serde_json::json!({"@type": "Sqlite", "path": dir.join("db.sqlite")}).to_string(),
         )
         .expect("the server's config");
-        let spawn = |extra: &[(&str, String)]| -> Child {
-            let out = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&log)
-                .expect("server log");
-            let mut cmd = Command::new(&tools.stalwart);
-            cmd.arg(format!("--config={}", config.display()))
-                .env("STALWART_RECOVERY_ADMIN", format!("admin:{ADMIN_PASSWORD}"))
-                .stdin(Stdio::null())
-                .stdout(out.try_clone().expect("log handle"))
-                .stderr(out);
-            for (k, v) in extra {
-                cmd.env(k, v);
-            }
-            cmd.spawn().expect("start the throwaway server")
-        };
-
         // First start, in recovery mode: it lets the registry be written before the listener exists.
         let recovery = [
             ("STALWART_RECOVERY_MODE", "true".to_owned()),
             ("STALWART_RECOVERY_MODE_PORT", setup.to_string()),
         ];
-        let mut first = listening(|| spawn(&recovery), setup, &log);
+        let mut first = listening(|| spawn(tools, &config, &log, &recovery), setup, &log);
         let plan_file = dir.join("plan.ndjson");
         std::fs::write(&plan_file, plan(port, jmap)).expect("the plan");
         let out = Command::new(&tools.cli)
@@ -148,8 +148,19 @@ impl Server {
         );
 
         let public = [("STALWART_PUBLIC_URL", format!("http://127.0.0.1:{port}"))];
-        let child = listening(|| spawn(&public), port, &log);
+        let child = listening(|| spawn(tools, &config, &log, &public), port, &log);
         Server { child, dir, port }
+    }
+
+    /// Stops the server and starts it again on the same port and data.
+    pub fn restart(&mut self, tools: &Tools) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let log = self.dir.join("server.log");
+        let config = self.dir.join("config.json");
+        let public = [("STALWART_PUBLIC_URL", self.url())];
+        let spawn = || spawn(tools, &config, &log, &public);
+        self.child = listening(spawn, self.port, &log);
     }
 
     pub fn url(&self) -> String {

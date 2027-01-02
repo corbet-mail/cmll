@@ -10,14 +10,17 @@
 //!
 //! One server of ours (Stalwart, 1.2.4 and 1.4.0) sends no events for what changes in an account
 //! that is shared with us, although RFC 8620 asks it to. So the states of accounts that are not
-//! our own are also asked for now and then while the stream is open; without that, a mail read in a
-//! shared mailbox would look unread until the next lost connection.
+//! our own are also asked for every [`Pace::poll`] while the stream is open, all of them in one
+//! request; without that, a mail that arrives in a shared mailbox would not be heard of until the
+//! next lost connection. The stream is read in a thread of its own, so that the wait on it ends
+//! when the next question is due.
 
-use crate::client::{AccountId, Client, read_failure, retry_after, transport};
+use crate::client::{AccountId, Call, Client, read_failure, retry_after, transport};
 use crate::error::{Error, Result};
-use serde_json::Value;
-use std::collections::BTreeMap;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read as _};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use ureq::BodyReader;
 use ureq::http::header;
@@ -38,8 +41,7 @@ pub struct Pace {
     /// died while the machine slept says nothing, not even that it is dead.
     pub ping: Duration,
     /// How often changes are asked for where the server does not push them: all of them when it
-    /// gives no event stream, and those of accounts shared with us also when it does. Then the
-    /// question goes out with the next event or ping, so it takes up to `ping` longer.
+    /// gives no event stream, and those of accounts shared with us also when it does.
     pub poll: Duration,
     /// The pause after a lost connection, doubled each time up to `longest_pause`.
     pub pause: Duration,
@@ -59,6 +61,9 @@ impl Default for Pace {
 
 type Stream = BufReader<BodyReader<'static>>;
 
+/// The events of an open stream, as its thread reads them; the first error is the last.
+type Heard = Receiver<Result<(String, String)>>;
+
 /// Waits for changes of some types of objects in some accounts. Made by [`Client::watch`].
 pub struct Watch<'c> {
     client: &'c Client,
@@ -66,7 +71,7 @@ pub struct Watch<'c> {
     types: Vec<String>,
     pace: Pace,
     known: States,
-    stream: Option<Stream>,
+    stream: Option<Heard>,
     /// When the states were last asked for.
     asked: Instant,
     /// The server gave no stream the last time.
@@ -77,7 +82,7 @@ pub struct Watch<'c> {
 }
 
 enum Opened {
-    Stream(Box<Stream>),
+    Stream(Heard),
     /// The server answers, but not with a stream.
     None,
 }
@@ -135,17 +140,30 @@ impl Watch<'_> {
 
     /// One event, or a new connection, or one round of asking.
     fn step(&mut self) -> Result<States> {
-        if let Some(stream) = &mut self.stream {
-            let (name, data) = event(stream)?;
-            // Only an event proves that the stream works: a server that takes the connection and
-            // drops it at once must not be asked again without a pause.
-            self.failed = 0;
-            let mut changed = match name.as_str() {
-                "state" => self.pushed(&data)?,
-                _ => States::new(),
+        if let Some(heard) = &self.stream {
+            let shared = self.shared();
+            let got = if shared.is_empty() {
+                heard.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            } else {
+                heard.recv_timeout(self.pace.poll.saturating_sub(self.asked.elapsed()))
             };
-            if self.asked.elapsed() >= self.pace.poll {
-                let shared = self.shared();
+            let mut changed = States::new();
+            match got {
+                Ok(got) => {
+                    let (name, data) = got?;
+                    // Only an event proves that the stream works: a server that takes the
+                    // connection and drops it at once must not be asked again without a pause.
+                    self.failed = 0;
+                    if name == "state" {
+                        changed = self.pushed(&data)?;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(Error::Transport("the event stream ended".into()));
+                }
+            }
+            if !shared.is_empty() && self.asked.elapsed() >= self.pace.poll {
                 self.ask(&shared, &mut changed)?;
             }
             return Ok(changed);
@@ -154,9 +172,9 @@ impl Watch<'_> {
             std::thread::sleep(self.pace.poll);
         }
         match self.open()? {
-            Opened::Stream(stream) => {
+            Opened::Stream(heard) => {
                 self.polling = false;
-                self.stream = Some(*stream);
+                self.stream = Some(heard);
             }
             Opened::None => self.polling = true,
         }
@@ -209,7 +227,7 @@ impl Watch<'_> {
                     return Ok(Opened::None);
                 }
                 let reader = response.into_body().into_reader();
-                Ok(Opened::Stream(Box::new(BufReader::new(reader))))
+                Ok(Opened::Stream(listen(BufReader::new(reader))?))
             }
             401 | 403 => Err(Error::Unauthorized { status }),
             429 | 503 => {
@@ -237,12 +255,40 @@ impl Watch<'_> {
             .collect()
     }
 
-    /// Asks for the states of these accounts and puts those that differ into `changed`.
+    /// Asks for the states of these accounts and puts those that differ into `changed`: every
+    /// account and type in one request, split only where the server takes no more calls.
     fn ask(&mut self, accounts: &[AccountId], changed: &mut States) -> Result<()> {
-        for account in accounts {
-            for kind in &self.types {
-                let state = self.client.get(account, kind, &[], &[])?.state;
-                take(&mut self.known, changed, account, kind, state);
+        let wanted: Vec<(&AccountId, &String)> = accounts
+            .iter()
+            .flat_map(|a| self.types.iter().map(move |t| (a, t)))
+            .collect();
+        let using: BTreeSet<&str> = self
+            .types
+            .iter()
+            .flat_map(|t| self.client.using_for(t))
+            .collect();
+        let using: Vec<&str> = using.into_iter().collect();
+        let room = self.client.limits().max_calls_in_request.max(1);
+        for (part, pairs) in wanted.chunks(room).enumerate() {
+            let calls: Vec<Call> = pairs
+                .iter()
+                .enumerate()
+                .map(|(i, (account, kind))| {
+                    // No ids: only the state is wanted.
+                    let args = json!({"accountId": account.as_str(), "ids": []});
+                    Call::new(format!("{kind}/get"), args, format!("{part}.{i}"))
+                })
+                .collect();
+            let answers = self.client.call(&using, &calls)?;
+            for (call, (account, kind)) in calls.iter().zip(pairs) {
+                let answer = answers
+                    .iter()
+                    .find(|a| a.id() == call.id)
+                    .ok_or_else(|| Error::Protocol("a call without an answer".into()))?;
+                let state = answer.result()?["state"]
+                    .as_str()
+                    .ok_or_else(|| Error::Protocol("an answer without a state".into()))?;
+                take(&mut self.known, changed, account, kind, state.to_owned());
             }
         }
         self.asked = Instant::now();
@@ -293,6 +339,25 @@ fn passes(e: &Error) -> bool {
         Error::Method(m) => matches!(m.kind.as_str(), "serverFail" | "serverUnavailable"),
         _ => false,
     }
+}
+
+/// Reads the stream in a thread of its own. The thread ends with the stream, or at the next event
+/// after nobody listens any more; a silent connection ends it after two ping intervals.
+fn listen(mut stream: Stream) -> Result<Heard> {
+    let (said, heard) = mpsc::sync_channel(16);
+    std::thread::Builder::new()
+        .name("jmap-events".into())
+        .spawn(move || {
+            loop {
+                let next = event(&mut stream);
+                let last = next.is_err();
+                if said.send(next).is_err() || last {
+                    return;
+                }
+            }
+        })
+        .map_err(Error::Io)?;
+    Ok(heard)
 }
 
 /// The next event: its name and data (the format of the HTML standard, "server-sent events").

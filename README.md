@@ -59,7 +59,7 @@ Nothing is missed that an event would have said: after every new connection the 
 | `Pace` | Meaning | Default |
 |---|---|---|
 | `ping` | the ping asked for, in whole seconds; a server may raise a small value (Stalwart to 30 s) | 60 s |
-| `poll` | how often to ask where nothing is pushed (no event source; accounts shared with us, which takes up to `ping` longer) | 5 min |
+| `poll` | how often to ask where nothing is pushed (no event source; accounts shared with us), all in one request | 5 min |
 | `pause`, `longest_pause` | after a lost connection, doubled up to the longest | 1 s, 60 s |
 
 ## Signing in at an identity provider

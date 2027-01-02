@@ -228,65 +228,141 @@ fn pauses_grow_while_the_connection_is_lost_and_stay_below_the_longest() {
     assert!(gaps.iter().all(|g| *g < 2000), "{gaps:?}");
 }
 
+/// The accounts a request asks about, one per method call.
+fn asked(request: &Request) -> Vec<String> {
+    request.json()["methodCalls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c[1]["accountId"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A server whose accounts `a2` and `a3` are not our own and change without an event; `limit` is
+/// how many method calls it takes in one request.
+fn sharing(theirs: Arc<Mutex<String>>, parts: Vec<(Duration, String)>, limit: usize) -> Fake {
+    Fake::new(move |request: &Request, base| {
+        if request.path == "/.well-known/jmap" {
+            let mut s = session(base, json!({"maxCallsInRequest": limit}));
+            s["accounts"]["a3"] = s["accounts"]["a2"].clone();
+            s["eventSourceUrl"] = json!(format!("{base}/events"));
+            reply(s)
+        } else if request.path.starts_with("/events") {
+            Reply::Events {
+                parts: parts.clone(),
+                hold: LONG,
+            }
+        } else {
+            let theirs = theirs.lock().unwrap().clone();
+            methods(request, |name, args| {
+                let state = match args["accountId"] == "a1" {
+                    true => "s1".to_owned(),
+                    false => theirs.clone(),
+                };
+                (
+                    name.to_owned(),
+                    json!({"state": state, "list": [], "notFound": []}),
+                )
+            })
+        }
+    })
+}
+
+/// A watch on all three accounts of [`sharing`].
+fn watching_all(fake: &Fake, types: &'static [&str], pace: Pace) -> Receiver<cmll::Result<States>> {
+    let client = fake.client();
+    let (send, states) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let all = ["a1", "a2", "a3"].map(AccountId::new);
+        let mut watch = client.watch(&all, types, pace);
+        while send.send(watch.wait()).is_ok() {}
+    });
+    states
+}
+
+fn questions(fake: &Fake) -> Vec<Vec<String>> {
+    let requests = fake.requests();
+    requests
+        .iter()
+        .filter(|r| r.path == "/api/")
+        .map(asked)
+        .collect()
+}
+
 #[test]
 fn what_is_shared_with_us_is_also_asked_for_while_listening() {
-    // The account `a2` of this server is not our own; its state changes, and no event says so.
-    for (poll, heard) in [(Duration::from_millis(100), true), (LONG, false)] {
-        let shared = Arc::new(Mutex::new("t1".to_owned()));
-        let state = shared.clone();
-        let fake = Fake::new(move |request: &Request, base| {
-            if request.path == "/.well-known/jmap" {
-                let mut s = session(base, json!({}));
-                s["eventSourceUrl"] = json!(format!("{base}/events"));
-                reply(s)
-            } else if request.path.starts_with("/events") {
-                let ping = (
-                    Duration::from_millis(100),
-                    "event: ping\ndata: {}\n\n".to_owned(),
-                );
-                Reply::Events {
-                    parts: vec![ping; 30],
-                    hold: LONG,
-                }
-            } else {
-                let theirs = request.json()["methodCalls"][0][1]["accountId"] == "a2";
-                let state = match theirs {
-                    true => state.lock().unwrap().clone(),
-                    false => "s1".to_owned(),
-                };
-                methods(request, |name, _| {
-                    (
-                        name.to_owned(),
-                        json!({"state": state, "list": [], "notFound": []}),
-                    )
-                })
-            }
-        });
-        let client = fake.client();
-        let (send, states) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let both = [AccountId::new("a1"), AccountId::new("a2")];
-            let pace = Pace { poll, ..fast() };
-            let mut watch = client.watch(&both, &["Email"], pace);
-            while send.send(watch.wait()).is_ok() {}
-        });
-        assert_eq!(answer(&states).unwrap().len(), 2);
-        *shared.lock().unwrap() = "t2".into();
+    // No event says that the shared accounts changed, and no ping comes that would be a chance to
+    // ask: the question has to go out on its own time. Not at all if that time is far off.
+    for (poll, heard) in [(Duration::from_millis(200), true), (LONG, false)] {
+        let theirs = Arc::new(Mutex::new("t1".to_owned()));
+        let fake = sharing(theirs.clone(), Vec::new(), 16);
+        let pace = Pace {
+            ping: Duration::from_secs(30),
+            poll,
+            ..fast()
+        };
+        let states = watching_all(&fake, &["Email"], pace);
+        assert_eq!(answer(&states).unwrap().len(), 3);
+        *theirs.lock().unwrap() = "t2".into();
         let next = states.recv_timeout(Duration::from_millis(1500));
         assert_eq!(next.is_ok(), heard, "{poll:?}");
         if let Ok(next) = next {
             let next = next.unwrap();
-            assert_eq!(next.len(), 1, "{next:?}");
+            assert_eq!(next.len(), 2, "{next:?}");
             assert_eq!(next[&AccountId::new("a2")]["Email"], "t2");
+            assert_eq!(next[&AccountId::new("a3")]["Email"], "t2");
         }
-        // Our own is asked for once, when the stream opens.
-        let mine = fake
-            .requests()
-            .iter()
-            .filter(|r| r.path == "/api/" && r.json()["methodCalls"][0][1]["accountId"] == "a1")
-            .count();
-        assert_eq!(mine, 1, "{poll:?}");
+        // The stream stays open through it.
+        assert_eq!(connections(&fake), 1, "{poll:?}");
+        // First all in one request, then only those that are not pushed, in one request.
+        let questions = questions(&fake);
+        assert_eq!(questions[0], ["a1", "a2", "a3"], "{poll:?}");
+        assert!(
+            questions[1..].iter().all(|q| q == &["a2", "a3"]),
+            "{questions:?}"
+        );
+        assert_eq!(questions.len() > 1, heard, "{questions:?}");
     }
+}
+
+#[test]
+fn a_question_is_on_time_also_while_events_keep_coming() {
+    let theirs = Arc::new(Mutex::new("t1".to_owned()));
+    // An event every 30 ms: never quiet for as long as `poll`.
+    let ping = (
+        Duration::from_millis(30),
+        "event: ping\ndata: {}\n\n".to_owned(),
+    );
+    let fake = sharing(theirs.clone(), vec![ping; 100], 16);
+    let pace = Pace {
+        poll: Duration::from_millis(300),
+        ..fast()
+    };
+    let states = watching_all(&fake, &["Email"], pace);
+    answer(&states).unwrap();
+    *theirs.lock().unwrap() = "t2".into();
+    let next = states.recv_timeout(Duration::from_millis(1500));
+    assert_eq!(next.expect("heard").unwrap().len(), 2);
+    // Not at every event.
+    std::thread::sleep(Duration::from_millis(900));
+    let count = questions(&fake).len();
+    assert!((3..=8).contains(&count), "{count}");
+}
+
+#[test]
+fn a_request_holds_no_more_calls_than_the_server_takes() {
+    let fake = sharing(Arc::new(Mutex::new("t1".to_owned())), Vec::new(), 4);
+    let pace = Pace {
+        poll: LONG,
+        ..fast()
+    };
+    let states = watching_all(&fake, &["Email", "Mailbox"], pace);
+    let first = answer(&states).unwrap();
+    assert!(first.values().all(|types| types.len() == 2), "{first:?}");
+    assert_eq!(
+        questions(&fake),
+        [vec!["a1", "a1", "a2", "a2"], vec!["a3", "a3"]]
+    );
 }
 
 #[test]
@@ -427,4 +503,47 @@ fn a_real_server_pushes_and_is_found_again_after_a_restart() {
             "the change after the restart was not heard"
         );
     }
+}
+
+#[test]
+fn a_real_server_is_asked_for_what_is_shared() {
+    let Some(t) = tools("a_real_server_is_asked_for_what_is_shared") else {
+        return;
+    };
+    let server = Server::start(&t, "");
+    let (owner, reader) = (server.client("two"), server.client("one"));
+    let theirs = owner.account(&Server::address("two")).unwrap();
+    let mine = reader.account(&Server::address("one")).unwrap();
+    let inbox = cmll::mail::folders(&owner, &theirs)
+        .unwrap()
+        .by_role("inbox")
+        .unwrap()
+        .id
+        .clone();
+    let mut update = Map::new();
+    let rights = json!({"mayReadItems": true});
+    update.insert(inbox.clone(), json!({"shareWith": {mine.as_str(): rights}}));
+    let shared = Set {
+        update,
+        ..Set::default()
+    };
+    owner.set(&theirs, "Mailbox", shared).unwrap();
+
+    let both = [mine, theirs.clone()];
+    let watcher = server.client("one");
+    let pace = Pace {
+        poll: Duration::from_millis(500),
+        ..Pace::default()
+    };
+    let (send, states) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut watch = watcher.watch(&both, &["Email"], pace);
+        while send.send(watch.wait()).is_ok() {}
+    });
+    assert_eq!(answer(&states).unwrap().len(), 2);
+    owner
+        .set(&theirs, "Email", create(mail(&inbox, "for both")))
+        .unwrap();
+    let now = owner.get(&theirs, "Email", &[], &[]).unwrap().state;
+    assert_eq!(answer(&states).unwrap()[&theirs]["Email"], now);
 }

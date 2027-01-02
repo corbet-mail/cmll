@@ -816,7 +816,7 @@ fn the_mail_server_takes_the_token_of_a_session() {
             "acceptedAudiences": {"cmll-test": true}, "claimUsername": "mailbox",
             "opaqueTokenValidation": "none", "skipAudienceValidation": false,
             "unscopedTokens": "interoperable", "allowIdTokenClaims": false,
-            "allowInvalidCerts": false, "trustedProvider": false, "lenientIssuerMatch": false
+            "allowInvalidCerts": false, "lenientIssuerMatch": false
         }}}),
     );
     let id = made["created"]["d"]["id"].as_str().unwrap().to_owned();

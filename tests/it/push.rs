@@ -316,12 +316,12 @@ fn what_is_shared_with_us_is_also_asked_for_while_listening() {
         assert_eq!(connections(&fake), 1, "{poll:?}");
         // First all in one request, then only those that are not pushed, in one request.
         let questions = questions(&fake);
-        assert_eq!(questions[0], ["a1", "a2", "a3"], "{poll:?}");
+        assert_eq!(questions[0], ["a1"], "{poll:?}");
         assert!(
             questions[1..].iter().all(|q| q == &["a2", "a3"]),
             "{questions:?}"
         );
-        assert_eq!(questions.len() > 1, heard, "{questions:?}");
+        assert_eq!(questions.len() > 2, heard, "{questions:?}");
     }
 }
 
@@ -413,14 +413,15 @@ fn pairs(all: &[(&str, &str)]) -> Vec<(String, String)> {
 
 #[test]
 fn an_account_that_refuses_ends_only_its_own_watching() {
-    // `a2` refuses from the start (as a shared calendar does), `a3` from the second question on.
+    // `a2` refuses from the start (as a shared calendar does), `a3` from the second time it is
+    // asked about. The first request asks about our own `a1`, the second about the shared ones.
     let fake = scripted(
         vec![(Duration::from_millis(300), state_event("a1", "s2"))],
         LONG,
         |n, account| match account {
             "a1" => Ok("s1"),
             "a2" => Err("accountNotSupportedByMethod"),
-            _ if n == 0 => Ok("u1"),
+            _ if n <= 1 => Ok("u1"),
             _ => Err("accountNotFound"),
         },
     );
@@ -452,32 +453,33 @@ fn an_account_that_refuses_ends_only_its_own_watching() {
 
 #[test]
 fn a_change_seen_before_a_failure_is_still_given() {
-    // After the connection was lost, the question finds `a1` changed and `a2` out of order, and
-    // from then on nothing is answered any more.
+    // Both accounts are shared with us, so a question that fails ends the round. After the
+    // connection was lost, it finds `a2` changed and `a3` out of order, and from then on nothing
+    // is answered any more.
     let fake = scripted(Vec::new(), NO_TIME, |n, account| match (account, n) {
-        ("a1", 0) => Ok("s1"),
-        ("a1", 1) => Ok("s2"),
+        ("a2", 0) => Ok("s1"),
+        ("a2", 1) => Ok("s2"),
         (_, 0) => Ok("t1"),
         _ => Err("serverUnavailable"),
     });
     let client = fake.client();
-    let both = ["a1", "a2"].map(AccountId::new);
+    let both = ["a2", "a3"].map(AccountId::new);
     let pace = Pace {
         poll: LONG,
         ..fast()
     };
     let mut watch = client.watch(&both, &["Email"], pace);
-    assert_eq!(given(&mut watch), pairs(&[("a1", "s1"), ("a2", "t1")]));
-    assert_eq!(given(&mut watch), pairs(&[("a1", "s2")]));
+    assert_eq!(given(&mut watch), pairs(&[("a2", "s1"), ("a3", "t1")]));
+    assert_eq!(given(&mut watch), pairs(&[("a2", "s2")]));
     // Out of order is not a refusal.
     assert!(watch.left_out().is_empty());
 
     // A pushed change, and the question that is due right after it fails.
     let fake = scripted(
-        vec![(Duration::from_millis(100), state_event("a1", "s2"))],
+        vec![(Duration::from_millis(100), state_event("a2", "s2"))],
         LONG,
         |n, account| match (account, n) {
-            ("a1", _) => Ok("s1"),
+            ("a2", 0) => Ok("s1"),
             (_, 0) => Ok("t1"),
             _ => Err("serverUnavailable"),
         },
@@ -488,18 +490,73 @@ fn a_change_seen_before_a_failure_is_still_given() {
         ..fast()
     };
     let mut watch = client.watch(&both, &["Email"], pace);
-    assert_eq!(given(&mut watch), pairs(&[("a1", "s1"), ("a2", "t1")]));
+    assert_eq!(given(&mut watch), pairs(&[("a2", "s1"), ("a3", "t1")]));
     let mut seen = Vec::new();
     let end = Instant::now() + Duration::from_secs(3);
     while Instant::now() < end {
         if let Some(states) = watch.wait_for(Duration::from_millis(500)).unwrap() {
             seen.extend(states.keys().map(|a| a.as_str().to_owned()));
-            if states.contains_key(&AccountId::new("a1")) {
+            if states.contains_key(&AccountId::new("a2")) {
                 break;
             }
         }
     }
-    assert_eq!(seen, ["a1"]);
+    assert_eq!(seen, ["a2"]);
+    // With no account of our own there is nothing to keep the stream for: the failed question
+    // counts like any other failure, and the connection is made anew after a pause.
+    assert!(
+        watch
+            .wait_for(Duration::from_millis(1500))
+            .unwrap()
+            .is_none()
+    );
+    assert!(connections(&fake) > 1);
+}
+
+#[test]
+fn a_shared_account_that_is_out_of_order_does_not_end_the_listening_for_our_own() {
+    // `a2` never answers properly; `a1`, our own, is pushed twice, long after that showed.
+    let fake = scripted(
+        vec![
+            (Duration::from_millis(300), state_event("a1", "s2")),
+            (Duration::from_millis(300), state_event("a1", "s3")),
+        ],
+        LONG,
+        |_, account| match account {
+            "a1" => Ok("s1"),
+            _ => Err("serverUnavailable"),
+        },
+    );
+    let client = fake.client();
+    let both = ["a1", "a2"].map(AccountId::new);
+    let pace = Pace {
+        poll: Duration::from_millis(100),
+        ..fast()
+    };
+    let mut watch = client.watch(&both, &["Email"], pace);
+    assert_eq!(given(&mut watch), pairs(&[("a1", "s1")]));
+    assert_eq!(given(&mut watch), pairs(&[("a1", "s2")]));
+    assert_eq!(given(&mut watch), pairs(&[("a1", "s3")]));
+    // One stream through all of it, the shared account asked again and again, and still watched.
+    assert_eq!(connections(&fake), 1);
+    // Again, but at its time, not at once.
+    let asked = questions(&fake).len();
+    assert!((4..20).contains(&asked), "{asked}");
+    assert!(watch.left_out().is_empty());
+}
+
+#[test]
+fn an_account_of_our_own_is_never_left_out() {
+    let fake = scripted(Vec::new(), LONG, |_, account| match account {
+        "a1" => Err("forbidden"),
+        _ => Ok("t1"),
+    });
+    let client = fake.client();
+    let both = ["a1", "a2"].map(AccountId::new);
+    let mut watch = client.watch(&both, &["Email"], fast());
+    let e = watch.wait_for(Duration::from_secs(20)).unwrap_err();
+    assert!(matches!(e, Error::Method(_)), "{e}");
+    assert!(watch.left_out().is_empty());
 }
 
 #[test]
@@ -530,7 +587,7 @@ fn a_wait_with_a_limit_ends_and_the_watch_goes_on() {
 
 #[test]
 fn a_request_holds_no_more_calls_than_the_server_takes() {
-    let fake = sharing(Arc::new(Mutex::new("t1".to_owned())), Vec::new(), 4);
+    let fake = sharing(Arc::new(Mutex::new("t1".to_owned())), Vec::new(), 3);
     let pace = Pace {
         poll: LONG,
         ..fast()
@@ -540,7 +597,7 @@ fn a_request_holds_no_more_calls_than_the_server_takes() {
     assert!(first.values().all(|types| types.len() == 2), "{first:?}");
     assert_eq!(
         questions(&fake),
-        [vec!["a1", "a1", "a2", "a2"], vec!["a3", "a3"]]
+        [vec!["a1", "a1"], vec!["a2", "a2", "a3"], vec!["a3"]]
     );
 }
 

@@ -121,9 +121,9 @@ impl Client {
 impl Watch<'_> {
     /// Blocks until a state differs from the one given last, and gives those that do; the first
     /// call gives all. Lost connections, timeouts and a server that is out of order are waited
-    /// out, for ever. An account that refuses a method is not watched any more
-    /// ([`Watch::left_out`]), the others are. An error is what waiting cannot repair: a refused
-    /// login, or no account left.
+    /// out, for ever. An account shared with us that refuses a method is not watched any more by
+    /// this watch ([`Watch::left_out`]), the others are. An error is what waiting cannot repair: a
+    /// refused login, a method refused for an account of our own, or no account left.
     pub fn wait(&mut self) -> Result<States> {
         loop {
             if let Some(changed) = self.next(None)? {
@@ -211,7 +211,7 @@ impl Watch<'_> {
                 }
             }
             if !shared.is_empty() && self.asked.elapsed() >= self.pace.poll {
-                self.ask(&shared)?;
+                self.ask_shared(&shared)?;
             }
             return Ok(());
         }
@@ -229,9 +229,18 @@ impl Watch<'_> {
             }
             Opened::None => self.polling = true,
         }
-        // Asked after the stream is open: a change between the two is in one of them.
-        let all = self.accounts.clone();
-        self.ask(&all)?;
+        // Asked after the stream is open: a change between the two is in one of them. Our own
+        // accounts first, so that one of somebody else's that hangs or is out of order does not
+        // keep them from us.
+        let shared = self.shared();
+        let mut own = self.accounts.clone();
+        own.retain(|a| !shared.contains(a));
+        if !own.is_empty() {
+            self.ask(&own)?;
+        }
+        if !shared.is_empty() {
+            self.ask_shared(&shared)?;
+        }
         if self.polling {
             self.failed = 0;
         }
@@ -294,15 +303,27 @@ impl Watch<'_> {
 
     /// The watched accounts that are not our own.
     fn shared(&self) -> Vec<AccountId> {
-        let theirs = |id: &AccountId| {
-            let listed = self.client.accounts();
-            listed.iter().any(|a| a.id == *id && !a.is_personal)
-        };
-        self.accounts
-            .iter()
-            .filter(|id| theirs(id))
-            .cloned()
-            .collect()
+        let mut shared = self.accounts.clone();
+        shared.retain(|a| self.is_shared(a));
+        shared
+    }
+
+    fn is_shared(&self, account: &AccountId) -> bool {
+        let listed = self.client.accounts();
+        listed.iter().any(|a| a.id == *account && !a.is_personal)
+    }
+
+    /// Asks about accounts shared with us. While we also watch one of our own, a question about
+    /// the others that fails for a passing reason is only asked again at its next time: ending the
+    /// stream for it would end the listening for our own too.
+    fn ask_shared(&mut self, shared: &[AccountId]) -> Result<()> {
+        match self.ask(shared) {
+            Err(e) if passes(&e) && shared.len() < self.accounts.len() => {
+                self.asked = Instant::now();
+                Ok(())
+            }
+            other => other,
+        }
     }
 
     /// Asks for the states of these accounts and notes those that differ: every account and type
@@ -346,7 +367,8 @@ impl Watch<'_> {
                     },
                     // This account will go on refusing: a shared calendar, say, lists mail and
                     // answers no mail method. It must not end the watch of the others.
-                    Err(Error::Method(m)) if !passes_method(&m.kind) => {
+                    // Never one of our own: its error is the caller's.
+                    Err(Error::Method(m)) if !passes_method(&m.kind) && self.is_shared(account) => {
                         self.leave_out(account, &m.kind);
                         refused = Some(Error::Method(m));
                     }
